@@ -28,9 +28,19 @@ import zlib from 'node:zlib'
 /** 帧魔数（小端序的 0xFD2FB528）。 */
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
-/** 只统计这个路由：OpenCode Go 上的 DeepSeek V4.1 Flash。 */
+/**
+ * 只统计这些路由：OpenCode Go 上的 DeepSeek V4.1 Flash。
+ *
+ * 为什么是两个：0.3.2 起改用 Harness 内置的 `opencode-go` 路由，自定义的
+ * `opencode-go-v41` 已废弃；但历史会话日志里记的仍是旧路由名。两个都认，
+ * 否则换路由那一刻起，「今天 / 本窗口」的金额会凭空掉一截。
+ */
+export const TRACKED_PROVIDERS = Object.freeze(['opencode-go', 'opencode-go-v41'])
+/** 旧名保留：外部若仍引用它，行为不变（指向已废弃的自定义路由）。 */
 export const TRACKED_PROVIDER = 'opencode-go-v41'
 export const TRACKED_MODEL = 'deepseek-v4.1-flash'
+/** 归因用的快速查表。 */
+const TRACKED = new Set(TRACKED_PROVIDERS)
 
 /** 单价表（USD / 1M tokens）。 */
 const RATES = {
@@ -343,7 +353,7 @@ export function summarizeSpend(options) {
         if (typeof event.time !== 'number') continue
         const message = event.data ? event.data.message : null
         const source = message && message.source ? message.source : null
-        if (!source || source.provider !== TRACKED_PROVIDER) continue
+        if (!source || !TRACKED.has(source.provider)) continue
         if (event.time > latestEventAt) latestEventAt = event.time
         accumulate(buckets, event.time, priceUsage(usage, isPeakHour(event.time)), usage)
         continue
@@ -353,7 +363,7 @@ export function summarizeSpend(options) {
       if (event.type !== 'assistant/chunk') continue
       const chunk = event.data ? event.data.chunk : null
       if (!chunk || chunk.type !== 'usage') continue
-      if (route === null || route.provider !== TRACKED_PROVIDER) continue
+      if (route === null || !TRACKED.has(route.provider)) continue
       if (typeof event.time !== 'number') continue
       // 记录统计到的最新用量时间，供界面判断数据新鲜度。
       if (event.time > latestEventAt) latestEventAt = event.time
