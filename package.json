@@ -1,7 +1,7 @@
 {
   "name": "dsh-quota",
-  "version": "0.3.2",
-  "description": "Local-only quota badge for DeepSeek Harness: shows the OpenCode Go subscription usage windows (5-hour / weekly / monthly) in the composer's bottom-right row. Credentials stay on the host half; zero third-party browser requests.",
+  "version": "0.4.0",
+  "description": "Local-only quota badge for DeepSeek Harness: shows OpenCode Go subscription usage windows (5-hour / weekly / monthly) in the composer's bottom-right row, with multi-account switching. Credentials stay on the host half; zero third-party browser requests.",
   "type": "module",
   "license": "MIT",
   "author": "leai9572000",

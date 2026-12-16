@@ -22,6 +22,24 @@ window.__ModuleLoader__.load({
     const NS = 'quota'
     const ROUTE = '/__dsh-quota'
     const POLL_MS = 60 * 1000
+    const ACCOUNT_STORAGE_KEY = 'dsh-quota:account'
+
+    function readStoredAccount() {
+      try {
+        const value = window.localStorage.getItem(ACCOUNT_STORAGE_KEY)
+        return value && value.length > 0 ? value : null
+      } catch {
+        return null
+      }
+    }
+
+    function writeStoredAccount(id) {
+      try {
+        window.localStorage.setItem(ACCOUNT_STORAGE_KEY, id)
+      } catch {
+        /* localStorage 不可用时只在本次渲染里记住 */
+      }
+    }
 
     // --- 文案（中英双语；locale 服务不可用时按浏览器语言兜底）-----------------------
 
@@ -46,8 +64,14 @@ window.__ModuleLoader__.load({
         goTitle: 'OpenCode Go（DeepSeek V4.1 Flash）',
         goHint: '百分比取自上游官方数据，与官方控制台一致。',
         openHint: '点击查看明细',
+        switchAccount: '切换账号',
+        defaultAccount: '默认',
+        accountFallback: '我的',
         localTitle: '本机今日花费',
+        localTitleMulti: '本机今日花费（账号合计）',
         localHint: '按 OpenCode Go 的单价表估算，只统计本机 DSH 的流量。其它电脑上的 DSH 用量不在其中。',
+        localHintMulti:
+          '按 OpenCode Go 的单价表估算，只统计本机 DSH 的流量（已配置账号合计）。其它电脑上的 DSH 用量不在其中。',
         localToday: '今天',
         localOffline: '本机统计不可用',
         localStale: '本机统计滞后约 {n} 分钟（会话日志攒批落盘）',
@@ -72,8 +96,14 @@ window.__ModuleLoader__.load({
         goTitle: 'OpenCode Go (DeepSeek V4.1 Flash)',
         goHint: 'Percentages come from the upstream API and match the official console.',
         openHint: 'Click for details',
+        switchAccount: 'Switch account',
+        defaultAccount: 'Default',
+        accountFallback: 'Mine',
         localTitle: 'Today on this machine',
+        localTitleMulti: 'Today on this machine (all accounts)',
         localHint: 'Estimated with the OpenCode Go rate card. Counts DSH traffic on this machine only; usage from your other computers is not included.',
+        localHintMulti:
+          'Estimated with the OpenCode Go rate card. Counts DSH traffic on this machine across all configured accounts; usage from your other computers is not included.',
         localToday: 'Today',
         localOffline: 'Local stats unavailable',
         localStale: 'Local stats lag by ~{n} min (session logs flush in batches)',
@@ -257,6 +287,29 @@ window.__ModuleLoader__.load({
       },
       panelHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 },
       panelTitle: { fontWeight: 600, fontSize: 12.5 },
+      accountBar: { display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 },
+      accountTab: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        padding: '2px 8px',
+        fontSize: 11,
+        lineHeight: 1.5,
+        borderRadius: 999,
+        cursor: 'pointer',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35))',
+        background: 'transparent',
+        color: 'inherit',
+        opacity: 0.7,
+      },
+      accountTabActive: {
+        opacity: 1,
+        fontWeight: 600,
+        borderColor: 'var(--dsw-alias-state-business-primary, #4a7cff)',
+        color: 'var(--dsw-alias-state-business-primary, #4a7cff)',
+      },
+      accountTag: { fontWeight: 600, opacity: 0.9 },
+      defaultMark: { opacity: 0.55, fontWeight: 400, fontSize: 10 },
       group: { marginTop: 10 },
       groupTitle: { fontWeight: 600, marginBottom: 6, opacity: 0.9 },
       hint: { opacity: 0.55, fontSize: 11, marginTop: 4 },
@@ -397,9 +450,10 @@ window.__ModuleLoader__.load({
      * 就无从得知那台机器花了多少，所以多窗口的本机金额没有可对照的意义；
      * 「今天花了多少」是使用者唯一真正关心的、且本机完全可知的绝对值。
      *
-     * @param props - `{ spend }`，即宿主快照里的 `spend` 字段。
+     * @param props - `{ spend, multi }`，`spend` 是宿主快照里的字段；`multi`
+     *   表示配置了多个账号（金额是这些账号的合计）。
      */
-    function LocalSpendGroup({ spend }) {
+    function LocalSpendGroup({ spend, multi }) {
       // 三种异常都要各自成句，否则使用者看到空白会以为插件坏了：
       //   spend 为 null       → 宿主没算（统计失败或还没跑完）
       //   latestEventAt 为 0  → 跑了，但一条 Go 用量都没扫到
@@ -435,9 +489,9 @@ window.__ModuleLoader__.load({
       return React.createElement(
         'div',
         { style: styles.group },
-        React.createElement('div', { style: styles.groupTitle }, t('localTitle')),
+        React.createElement('div', { style: styles.groupTitle }, t(multi ? 'localTitleMulti' : 'localTitle')),
         body,
-        React.createElement('div', { style: styles.hint }, t('localHint')),
+        React.createElement('div', { style: styles.hint }, t(multi ? 'localHintMulti' : 'localHint')),
       )
     }
     /**
@@ -487,6 +541,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [busy, setBusy] = useState(false)
       const [open, setOpen] = useState(false)
+      const [accountId, setAccountId] = useState(readStoredAccount)
       const rootRef = useRef(null)
 
       const load = useCallback(async (force) => {
@@ -499,6 +554,11 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false)
         }
+      }, [])
+
+      const chooseAccount = useCallback((id) => {
+        setAccountId(id)
+        writeStoredAccount(id)
       }, [])
 
       useEffect(() => {
@@ -527,7 +587,19 @@ window.__ModuleLoader__.load({
         }
       }, [open])
 
-      const go = state && state.opencodego ? state.opencodego : null
+      // 宿主返回 accounts（多账号）后优先用它；旧宿主只有 opencodego 时按单账号用。
+      const accountList =
+        state === null
+          ? []
+          : Array.isArray(state.accounts) && state.accounts.length > 0
+            ? state.accounts
+            : state.opencodego
+              ? [{ id: 'default', label: t('accountFallback'), ...state.opencodego }]
+              : []
+      const defaultAccount =
+        accountList.find((account) => account.id === (state && state.defaultAccountId)) || accountList[0] || null
+      const activeAccount = accountList.find((account) => account.id === accountId) || defaultAccount
+      const go = activeAccount
       const windows = go && go.status === 'ok' && go.windows ? go.windows : null
 
 
@@ -565,6 +637,12 @@ window.__ModuleLoader__.load({
               { key },
               fmtWindowPercent(window),
             ),
+          )
+        }
+        if (accountList.length > 1 && activeAccount) {
+          parts.unshift(
+            React.createElement('span', { key: 'account', style: styles.accountTag }, activeAccount.label || activeAccount.id),
+            React.createElement('span', { key: 'account-sep', style: styles.sep }, '·'),
           )
         }
         summary = parts
@@ -605,6 +683,31 @@ window.__ModuleLoader__.load({
           ),
         ),
 
+        // 多账号时切换展示哪个账号的官方额度；单账号或旧快照不渲染这一行。
+        accountList.length > 1
+          ? React.createElement(
+              'div',
+              { style: styles.accountBar, role: 'group', 'aria-label': t('switchAccount') },
+              accountList.map((account) => {
+                const selected = activeAccount !== null && account.id === activeAccount.id
+                return React.createElement(
+                  'button',
+                  {
+                    key: account.id,
+                    type: 'button',
+                    style: { ...styles.accountTab, ...(selected ? styles.accountTabActive : {}) },
+                    'aria-pressed': selected,
+                    onClick: () => chooseAccount(account.id),
+                  },
+                  account.label || account.id,
+                  account.id === (state ? state.defaultAccountId : null)
+                    ? React.createElement('span', { style: styles.defaultMark }, ` ${t('defaultAccount')}`)
+                    : null,
+                )
+              }),
+            )
+          : null,
+
         // Go 窗口额度
         React.createElement(
           'div',
@@ -636,7 +739,7 @@ window.__ModuleLoader__.load({
         ),
 
         // 本机今日花费（美刀）：绝对值口径，与上方官方百分比并列但互不换算。
-        React.createElement(LocalSpendGroup, { spend: state ? state.spend : null }),
+        React.createElement(LocalSpendGroup, { spend: state ? state.spend : null, multi: accountList.length > 1 }),
 
         error !== null ? React.createElement('div', { style: { ...styles.err, marginTop: 10 } }, error) : null,
         React.createElement(

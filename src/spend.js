@@ -240,11 +240,16 @@ function accumulate(buckets, at, cost, usage) {
  * 数值是**按单价表本地计价**的估算，不等于 OpenCode 控制台的账单口径；
  * 只覆盖本机 DSH 的流量，其它客户端（OpenCode CLI/TUI 等）不计入。
  *
- * @param options - `{ sessionsRoot, now }`。
+ * @param options - `{ sessionsRoot, now, trackedProviders }`；`trackedProviders` 缺省用
+ *   {@link TRACKED_PROVIDERS}，多账号配置可把第二个账号的 provider 路由并进来。
  * @returns `{ now, today, rolling5h, weekly, monthly, scannedFiles }`。
  */
 export function summarizeSpend(options) {
   const now = options && Number.isFinite(options.now) ? options.now : Date.now()
+  const tracked =
+    options && Array.isArray(options.trackedProviders) && options.trackedProviders.length > 0
+      ? new Set(options.trackedProviders.filter((provider) => typeof provider === 'string' && provider.length > 0))
+      : TRACKED
   // 需要统计的 sessions 根目录（可以有多个）。
   //
   // 为什么不止一个：备用实例（rescue）用独立的 DSH_HOME（`~/.dsh-rescue/home`），
@@ -353,7 +358,7 @@ export function summarizeSpend(options) {
         if (typeof event.time !== 'number') continue
         const message = event.data ? event.data.message : null
         const source = message && message.source ? message.source : null
-        if (!source || !TRACKED.has(source.provider)) continue
+        if (!source || !tracked.has(source.provider)) continue
         if (event.time > latestEventAt) latestEventAt = event.time
         accumulate(buckets, event.time, priceUsage(usage, isPeakHour(event.time)), usage)
         continue
@@ -363,7 +368,7 @@ export function summarizeSpend(options) {
       if (event.type !== 'assistant/chunk') continue
       const chunk = event.data ? event.data.chunk : null
       if (!chunk || chunk.type !== 'usage') continue
-      if (route === null || !TRACKED.has(route.provider)) continue
+      if (route === null || !tracked.has(route.provider)) continue
       if (typeof event.time !== 'number') continue
       // 记录统计到的最新用量时间，供界面判断数据新鲜度。
       if (event.time > latestEventAt) latestEventAt = event.time

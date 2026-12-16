@@ -1,11 +1,40 @@
 # dsh-quota
 
-> v0.3.2
+> v0.4.0
 
 在 DeepSeek Harness Web GUI 的输入框右下角显示 **OpenCode Go 订阅额度**。
 
+## 多账号（v0.4.0 新增）
+
+在 profile 的 `cordis.patch.yml` 里给 `dsh-quota` 行加配置，即可同时配置多个
+OpenCode Go 账号，并在面板里切换看哪一个：
+
+```yaml
+- id: dsh-quota
+  config:
+    accounts:
+      - id: mine
+        label: 我的
+        credentialRef: OPENCODE_API_KEY
+        provider: opencode-go
+      - id: dongge
+        label: 东哥
+        credentialRef: OPENCODE_API_KEY_DONGGE
+        provider: opencode-go-dongge
+    defaultAccountId: mine
+```
+
+- `credentialRef` 是 `~/.dsh/.credentials.yaml`（或环境变量）里的引用名，密钥只在宿主侧解析。
+- `label` 是面板上显示的账号名；`defaultAccountId` 是默认展示的账号（省略时用第一条）。
+- `provider`（可选）是对应的 DSH 模型路由名；配好后「本机今日花费」的统计会把它也算进去。
+- 展开面板后顶部会出现账号切换按钮，点击只切换**展示哪个账号**的官方额度。选择记在
+  localStorage 的 `dsh-quota:account`，刷新后保留；从没选过时展示默认账号。
+- 不配置 `accounts` 时保持旧行为：单个账号，读 `OPENCODE_API_KEY`。
+- 多账号时「本机今日花费」是**所有已配置账号的合计**（按 provider 路由归因，不按账号拆分）。
+
 ## 显示什么
 胶囊（收起态）：`5 小时 2% · 本周 4% · 本月 10%` —— 只有官方额度。
+多账号时胶囊前面还会带当前展示的账号名。
 点击展开明细面板。
 
 **第一组：OpenCode Go 的官方额度（三个窗口）**
@@ -82,7 +111,7 @@ v0.2.x 曾提供第二个「本机」数据源：用本机会话日志的 token 
 1. 扫描 `~/.dsh/sessions/**/session.jsonl.zstd`（只看有数据落入窗口的文件）；
 2. 按 `request/header` 事件的 `config.provider` / `config.model` 给每次请求归因；
 3. 取 `assistant/chunk`（`chunk.type === "usage"`）里 provider 上报的精确 token 数；
-4. 只统计 `opencode-go-v41` + `deepseek-v4.1-flash`；
+4. 只统计 `opencode-go`（及旧的 `opencode-go-v41`、配置的账号 `provider` 路由）上的 `deepseek-v4.1-flash`；
 5. 按单价计价（USD / 1M tokens）：
    - 低谷（Off-Peak）输入 0.15 / 输出 0.60 / 缓存读 0.003
    - 高峰（Peak）输入 0.30 / 输出 1.20 / 缓存读 0.006

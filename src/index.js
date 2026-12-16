@@ -29,9 +29,55 @@
 //   * 上游失败只暴露粗粒度原因（无 key / 鉴权失败 / 上游错误 / 超时 / 结构不符），
 //     不回显上游响应正文。
 
-import { V41_WINDOW_BUDGET_USD, summarizeSpend } from './spend.js'
+import { TRACKED_PROVIDERS, V41_WINDOW_BUDGET_USD, summarizeSpend } from './spend.js'
 
 export const name = 'dsh-quota'
+
+/** 没有配置 accounts 时的旧单账号行为（`OPENCODE_API_KEY`）。 */
+const DEFAULT_ACCOUNTS = [{ id: 'default', label: '我的', credentialRef: 'OPENCODE_API_KEY' }]
+
+/**
+ * 把 profile 里 `dsh-quota` 的配置归一成可用账号列表。
+ *
+ * 配置面（全部可选，配置在 profile 的 cordis.patch.yml 的 dsh-quota 行里）：
+ *   accounts: [{ id, label, credentialRef, provider? }]
+ *   defaultAccountId: string
+ *
+ * 没有 accounts 时与旧版一样，只读 `OPENCODE_API_KEY`。
+ * 缺 id / 缺 credentialRef / 重复 id 的条目直接跳过；跳过之后没有可用账号时
+ * 回退到默认账号，避免一条配置笔误让整个额度面板消失。
+ *
+ * @param config - dsh-quota 行的原始配置。
+ * @returns `{ accounts, defaultAccountId, trackedProviders }`。
+ */
+function resolveQuotaConfig(config) {
+  const accounts = []
+  const rawAccounts = config && Array.isArray(config.accounts) ? config.accounts : null
+  if (rawAccounts !== null) {
+    for (const raw of rawAccounts) {
+      if (!raw || typeof raw !== 'object') continue
+      const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+      const credentialRef = typeof raw.credentialRef === 'string' ? raw.credentialRef.trim() : ''
+      if (!id || !credentialRef) continue
+      if (accounts.some((account) => account.id === id)) continue
+      const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : id
+      const account = { id, label, credentialRef }
+      if (typeof raw.provider === 'string' && raw.provider.trim()) account.provider = raw.provider.trim()
+      accounts.push(account)
+    }
+  }
+  if (accounts.length === 0) accounts.push({ ...DEFAULT_ACCOUNTS[0] })
+
+  const wanted = config && typeof config.defaultAccountId === 'string' ? config.defaultAccountId : null
+  const defaultAccountId = accounts.some((account) => account.id === wanted) ? wanted : accounts[0].id
+
+  // 本机花费仍归到 OpenCode Go 的 V4.1 Flash 路由；把各账号声明的 provider 路由
+  // 也并进跟踪集合，否则第二个账号的流量会被漏算。
+  const tracked = new Set(TRACKED_PROVIDERS)
+  for (const account of accounts) if (account.provider) tracked.add(account.provider)
+
+  return { accounts, defaultAccountId, trackedProviders: [...tracked] }
+}
 
 /**
  * webServer 是软依赖：通过 ctx.get / ctx.inject 惰性获取，
@@ -227,12 +273,14 @@ function normalizeWindow(raw, local, latestEventAt) {
  *
  * @param ctx - cordis 上下文。
  * @param spend - 本机花费统计（可能为 null）。
+ * @param credentialRef - 这个账号的凭据引用名（缺省沿用旧版 OPENCODE_API_KEY）。
+ * @param trackedProviders - 本机花费统计跟踪的 provider 路由。
  * @returns 快照对象（永远带 `status` 字段）。
  */
-async function readOpenCodeGo(ctx, spend) {
-  const apiKey = await resolveSecret(ctx, 'OPENCODE_API_KEY')
+async function readOpenCodeGo(ctx, spend, credentialRef = 'OPENCODE_API_KEY', trackedProviders = TRACKED_PROVIDERS) {
+  const apiKey = await resolveSecret(ctx, credentialRef)
   if (apiKey === undefined) {
-    return { status: 'no-credential', credentialRef: 'OPENCODE_API_KEY' }
+    return { status: 'no-credential', credentialRef }
   }
 
   let response
@@ -279,7 +327,7 @@ async function readOpenCodeGo(ctx, spend) {
   // 注意：调用方传进来的 spend 是按旧阈值算的，必须重算而不是复用，
   // 否则 weekly 对齐到自然周后金额仍然是旧口径的值。
   const measured = measureWindows(
-    summarizeSpend({ officialWindows }),
+    summarizeSpend({ officialWindows, trackedProviders }),
   )
   const latestEventAt = spend && typeof spend.latestEventAt === 'number' ? spend.latestEventAt : null
   const windows = {
@@ -393,15 +441,16 @@ let spendCache = null // { at: number, value: object }
  * 没有对照意义），少传三个窗口也省一点序列化开销。
  *
  * @param force - 是否忽略 TTL。
+ * @param trackedProviders - 本机花费计入的 provider 路由（各已配置账号的并集）。
  * @returns `{ today, latestEventAt }`；失败或没有数据时返回 null。
  */
-function readSpend(force) {
+function readSpend(force, trackedProviders) {
   if (!force && spendCache !== null && Date.now() - spendCache.at < SPEND_TTL_MS) {
     return spendCache.value
   }
 
   try {
-    const all = summarizeSpend({})
+    const all = summarizeSpend({ trackedProviders })
     const value = { today: all.today, latestEventAt: all.latestEventAt }
     spendCache = { at: Date.now(), value }
     return value
@@ -416,18 +465,28 @@ function readSpend(force) {
  * @param ctx - cordis 上下文。
  * @param route - 客户端报告的当前路由，仅用于回显排查。
  * @param forceSpend - 是否强制重算本机花费。
+ * @param quota - {@link resolveQuotaConfig} 的结果（账号列表、默认账号、跟踪路由）。
  * @returns 快照响应体。
  */
-async function buildSnapshot(ctx, route, forceSpend) {
+async function buildSnapshot(ctx, route, forceSpend, quota) {
   // 本机今日花费：带 5 分钟 TTL，只有 TTL 过期或用户点刷新才会重算（约 800ms）。
-  const spend = readSpend(forceSpend === true)
-  const openCodeGo = await readOpenCodeGo(ctx, spend)
+  const spend = readSpend(forceSpend === true, quota.trackedProviders)
+  const results = await Promise.all(
+    quota.accounts.map((account) =>
+      readOpenCodeGo(ctx, spend, account.credentialRef, quota.trackedProviders),
+    ),
+  )
+  const accounts = quota.accounts.map((account, index) => ({ ...account, ...results[index] }))
+  const defaultAccount = accounts.find((account) => account.id === quota.defaultAccountId) || accounts[0]
   return {
     ok: true,
     fetchedAt: new Date().toISOString(),
     ttlMs: CACHE_TTL_MS,
     route: route && typeof route === 'object' ? { provider: route.provider ?? null, model: route.model ?? null } : null,
-    opencodego: openCodeGo,
+    accounts,
+    defaultAccountId: defaultAccount.id,
+    // 旧客户端兼容：没有 accounts 概念时默认展示的仍是第一个（默认）账号。
+    opencodego: defaultAccount,
     spend,
   }
 }
@@ -436,12 +495,13 @@ async function buildSnapshot(ctx, route, forceSpend) {
  * 取快照：额度按 60 秒 TTL；`force=true` 时同时重算本机花费。
  *
  * @param ctx - cordis 上下文。
- * @param options - `{ force, route }`。
+ * @param options - `{ force, route, quota }`。
  * @returns 快照响应体。
  */
 async function getSnapshot(ctx, options) {
   const force = options !== undefined && options.force === true
   const route = options === undefined ? null : options.route
+  const quota = options && options.quota ? options.quota : resolveQuotaConfig(null)
   const spendStale = spendCache === null || Date.now() - spendCache.at >= SPEND_TTL_MS
 
   if (!force && !spendStale && cache !== null && Date.now() - cache.at < CACHE_TTL_MS) {
@@ -453,7 +513,7 @@ async function getSnapshot(ctx, options) {
   }
   if (inflight !== null) return inflight
 
-  inflight = buildSnapshot(ctx, route, force)
+  inflight = buildSnapshot(ctx, route, force, quota)
     .then((body) => {
       cache = { at: Date.now(), body }
       return body
@@ -484,7 +544,13 @@ function readRoute(url) {
 
 // --- 插件入口 ----------------------------------------------------------------
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  const quota = resolveQuotaConfig(config)
+
+  // 配置重载后旧缓存里的账号列表可能已经过期，直接清掉，下一次请求重建。
+  cache = null
+  spendCache = null
+
   /**
    * 浏览器信任栅栏（移植自 dsh-whale-widget 的做法）。
    *
@@ -526,7 +592,7 @@ export function apply(ctx) {
 
   async function handleState(req, res) {
     try {
-      sendJson(res, 200, await getSnapshot(ctx, { force: false, route: readRoute(req.url) }))
+      sendJson(res, 200, await getSnapshot(ctx, { force: false, route: readRoute(req.url), quota }))
     } catch (error) {
       logLine(ctx, `[dsh-quota] state 失败: ${error && error.message ? error.message : String(error)}`)
       sendJson(res, 500, { ok: false, error: 'quota-state-failed' })
@@ -539,7 +605,7 @@ export function apply(ctx) {
       return
     }
     try {
-      sendJson(res, 200, await getSnapshot(ctx, { force: true, route: readRoute(req.url) }))
+      sendJson(res, 200, await getSnapshot(ctx, { force: true, route: readRoute(req.url), quota }))
     } catch (error) {
       logLine(ctx, `[dsh-quota] refresh 失败: ${error && error.message ? error.message : String(error)}`)
       sendJson(res, 500, { ok: false, error: 'quota-refresh-failed' })
@@ -583,5 +649,5 @@ export function apply(ctx) {
     })
   }
 
-  logLine(ctx, '[dsh-quota] 已挂载 /__dsh-quota（Go 额度 + 今日花费 + DeepSeek 余额）')
+  logLine(ctx, `[dsh-quota] 已挂载 /__dsh-quota（Go 额度 + 今日花费 + DeepSeek 余额，${quota.accounts.length} 个账号）`)
 }
