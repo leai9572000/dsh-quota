@@ -9,9 +9,13 @@
 // 也就是输入框下方、模型选择器/上下文表左侧的那一撮，属于官方支持的插槽。
 // 额度数据全部由宿主半侧抓取，浏览器永远看不到 API key。
 //
-// 关于百分比：直接展示 **上游官方整数**（如 10%），与官方控制台完全一致。
-// 不再使用本机估算的小数——本机统计只覆盖 DSH 自身流量，不含 Claude Code 等
-// 其它客户端，且单价可能随上游调整，两者天然对不上。
+// 百分比一律展示上游官方整数（如 10%）。金额分成三本账：
+//   今日有后台导出：我 = 当前 key 的账号导出值，其他人 = 同 workspace 其他账号导出值，
+//                  直接对得上后台，不把日志攒批的时间差塞进其他人；
+//   官方窗口（5 小时 / 本周 / 本月）：我 = 本机会话日志估算，
+//                  其他人 = 账号官方总量 − 我（按官方整数百分比估算）；
+//   官方合计 = 官方百分比 × 当前月额度 / 窗口占比。
+// 面板跟随顶部账号标签，只展开当前选中账号的额度与用量。
 
 window.__ModuleLoader__.load({
   id: 'dsh-quota',
@@ -75,6 +79,22 @@ window.__ModuleLoader__.load({
         localToday: '今天',
         localOffline: '本机统计不可用',
         localStale: '本机统计滞后约 {n} 分钟（会话日志攒批落盘）',
+        channelTitle: '本账号用量拆分',
+        channelHint:
+          '切换上方账号标签会同时切换额度与用量。今日导出按 UTC 日：「我」取当前 key 的账号导出值，「其他人」取同 workspace 其他账号；没有 Usage 读取权限时今日其他人显示 —。5 小时/本周/本月为官方窗口估算：我来自本机会话日志，其他人 = 官方总量 − 我。',
+        localMe: '我',
+        others: '其他人',
+        officialShort: '官方约',
+        amount: '金额',
+        tokens: 'Tokens',
+        officialToday: '后台今日合计',
+        todayUtcHint: '今日后台数据按 UTC 日',
+        exportMissingScope: '该账号的 key 未开通 Usage 读取权限，今日其他人无法估算',
+        exportUnauthorized: '后台导出鉴权失败，今日其他人无法估算',
+        exportUnavailable: '后台导出暂不可用，今日其他人无法估算',
+        exportNoCredential: '未配置该账号凭据，无法读取后台数据',
+        tokenBreakdown: '输入 {input} · 输出 {output} · 缓存读 {cache}',
+        windowEstimateHint: '本机为会话日志估算；官方与其他人为按官方额度百分比估算',
       },
       en: {
         label: 'Quota',
@@ -107,6 +127,22 @@ window.__ModuleLoader__.load({
         localToday: 'Today',
         localOffline: 'Local stats unavailable',
         localStale: 'Local stats lag by ~{n} min (session logs flush in batches)',
+        channelTitle: 'Usage breakdown for this account',
+        channelHint:
+          'The account tabs above switch both quota and usage. Today’s export uses UTC: “Me” is the current key’s exported account and “Others” are other accounts in the workspace; without Usage read permission today’s Others shows —. For 5-hour / weekly / monthly, Me comes from local session logs and Others = official total − Me.',
+        localMe: 'Me',
+        others: 'Others',
+        officialShort: 'Official',
+        amount: 'Amount',
+        tokens: 'Tokens',
+        officialToday: 'Official total today',
+        todayUtcHint: 'Daily backend data uses the UTC day',
+        exportMissingScope: 'This key lacks Usage read permission, so today’s usage by others cannot be estimated',
+        exportUnauthorized: 'Usage export authorization failed; today’s usage by others cannot be estimated',
+        exportUnavailable: 'Usage export is temporarily unavailable; today’s usage by others cannot be estimated',
+        exportNoCredential: 'No credential configured for this account; backend data is unavailable',
+        tokenBreakdown: 'Input {input} · Output {output} · Cache read {cache}',
+        windowEstimateHint: 'Local is estimated from session logs; official and others are estimated from official quota percentages',
       },
     }
 
@@ -144,13 +180,8 @@ window.__ModuleLoader__.load({
       return text
     }
 
-    // 原先这里有一套「官方 / 本机」数据源切换（localStorage 记忆 + 自动判定 +
-    // 百分比取本机小数）。v0.3.0 已移除，原因：
-    //   1. 本机金额÷预算的预算基数与官方口径对不上（实测三窗口反推出的隐含预算
-    //      相差 2~2.5 倍），除出来的小数看着精确但并不准；
-    //   2. 百分比只有一个权威口径 —— 上游官方整数。
-    // 本机数据由宿主端计算并随快照下发，v0.3.1 起在面板里以**金额**形式展示
-    // （见 LocalSpendGroup）：比率用官方、绝对值用本机，两者不混算。
+    // 百分比以官方整数为准；本机金额用于和官方总量做差额估算，不拿它伪造
+    // 「更精确的百分比」。v0.5.0 起宿主按账号返回 today / windows 三本账。
 
     async function fetchState(force) {
       const response = await fetch(force ? `${ROUTE}/refresh` : `${ROUTE}/state`, {
@@ -184,17 +215,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /**
-     * 百分比：**一律用官方整数**（如 "10%"）。
-     *
-     * 为什么不再用本机金额 ÷ 预算：那个预算基数（$12/$30/$60）与官方口径对不上，
-     * 实测 rolling $0.89/12 = 7.4% 而官方 6%，weekly 更是差 50 多个百分点。
-     * 既然基数不可信，就不该拿它除出一个看似精确的百分比。
-     * 本机数据只在面板里以**金额**形式展示。
-     *
-     * @param window - 宿主返回的窗口对象。
-     * @returns 形如 "10%"。
-     */
+    /** 官方整数百分比：进度条、余额文案都以它为准。 */
     function fmtWindowPercent(window) {
       const raw = Number(window.percent)
       return `${Number.isFinite(raw) ? Math.round(raw) : 0}%`
@@ -245,6 +266,35 @@ window.__ModuleLoader__.load({
       return `$${amount.toFixed(2)}`
     }
 
+    /** token 数的紧凑显示：1234 → 1.2K，6.7M，173.6M。 */
+    function fmtTokens(value) {
+      if (typeof value !== 'number' && typeof value !== 'string') return '—'
+      if (value === '') return '—'
+      const count = Number(value)
+      if (!Number.isFinite(count) || count < 0) return '—'
+      if (count < 1000) return String(Math.round(count))
+      if (count < 1e6) return `${(count / 1e3).toFixed(1)}K`
+      if (count < 1e9) return `${(count / 1e6).toFixed(2)}M`
+      return `${(count / 1e9).toFixed(2)}B`
+    }
+
+    function tokenTitle(bucket) {
+      const tokens = bucket && bucket.tokens ? bucket.tokens : null
+      if (!tokens) return undefined
+      return t('tokenBreakdown', {
+        input: fmtTokens(tokens.input),
+        output: fmtTokens(tokens.output),
+        cache: fmtTokens(tokens.cacheRead),
+      })
+    }
+
+    function exportReasonText(reason) {
+      if (reason === 'missing-scope') return t('exportMissingScope')
+      if (reason === 'unauthorized') return t('exportUnauthorized')
+      if (reason === 'no-credential') return t('exportNoCredential')
+      return t('exportUnavailable')
+    }
+
     // --- 样式（只用主题变量，跟随明暗）--------------------------------------------
 
     const styles = {
@@ -274,7 +324,9 @@ window.__ModuleLoader__.load({
         right: 0,
         bottom: 'calc(100% + 8px)',
         zIndex: 40,
-        width: 316,
+        width: 360,
+        maxHeight: 'min(76vh, 680px)',
+        overflowY: 'auto',
         padding: '10px 12px 12px',
         borderRadius: 10,
         border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))',
@@ -355,6 +407,42 @@ window.__ModuleLoader__.load({
         fontVariantNumeric: 'tabular-nums',
         fontWeight: 600,
       },
+      section: { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))' },
+      channelCard: {
+        marginTop: 6,
+        padding: '7px 8px 8px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22))',
+        background: 'rgba(128,128,128,.05)',
+      },
+      channelHead: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, marginBottom: 4 },
+      channelName: { fontWeight: 600, fontSize: 12 },
+      usageGrid: {
+        display: 'grid',
+        gridTemplateColumns: 'minmax(76px, 1fr) auto auto',
+        columnGap: 10,
+        rowGap: 2,
+        alignItems: 'baseline',
+        fontSize: 11.5,
+      },
+      colHead: { fontSize: 10, opacity: 0.5, textAlign: 'right' },
+      num: { textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      numStrong: { textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 600, whiteSpace: 'nowrap' },
+      windowGrid: {
+        display: 'grid',
+        gridTemplateColumns: 'minmax(64px, 1.15fr) repeat(3, minmax(52px, 1fr))',
+        columnGap: 6,
+        rowGap: 2,
+        alignItems: 'baseline',
+        marginTop: 6,
+        paddingTop: 5,
+        borderTop: '1px dotted var(--dsw-alias-border-l1, rgba(128,128,128,.25))',
+        fontSize: 10.5,
+      },
+      windowLabel: { opacity: 0.72, whiteSpace: 'nowrap' },
+      officialTotal: { opacity: 0.58, textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      todayOfficial: { marginTop: 3, fontSize: 10, opacity: 0.5, fontVariantNumeric: 'tabular-nums' },
+      note: { marginTop: 3, fontSize: 10.5, opacity: 0.58 },
     }
 
     /** 按用量着色：低用量中性，越高越警示。 */
@@ -364,28 +452,13 @@ window.__ModuleLoader__.load({
       return 'var(--dsw-alias-state-business-primary, #4a7cff)'
     }
 
-    /**
-     * 进度条与着色用的数值：**一律用官方整数百分比**。
-     *
-     * 不再取本机金额 ÷ 预算：预算基数不可信（见 fmtWindowPercent 的说明），
-     * 用它算出的宽度会误导。官方整数才是权威口径。
-     *
-     * @param window - 宿主返回的窗口对象。
-     * @returns 用于宽度与配色的百分数。
-     */
+    /** 进度条与着色用的数值：一律用官方整数百分比。 */
     function effectivePercent(window) {
       const raw = Number(window.percent)
       return Number.isFinite(raw) ? raw : 0
     }
 
-    /**
-     * 单个额度窗口行：进度条 + 官方百分比 + 重置倒计时。
-     *
-     * 不再接收 source 参数：百分比只有一个权威口径（上游官方整数），
-     * 本机金额与金额÷预算的小数已从界面移除（见文件上方说明）。
-     *
-     * @param props - `{ label, window }`。
-     */
+    /** 单个额度窗口行：进度条 + 官方百分比 + 重置倒计时。 */
     function WindowRow({ label, window }) {
       if (!window) {
         return React.createElement(
@@ -435,24 +508,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /**
-     * 「本机今日花费」分组：只用**美刀金额**展示本机今天的花费，不画进度条、不算百分比。
-     *
-     * 为什么只给金额、不给百分比：预算基数（$12 / $30 / $60）虽然取自官方文档，
-     * 但实测把本机金额除以它得到的百分比与官方对不上（官方 rolling 6% 而本机
-     * $0.89/12 = 7.4%，weekly 更差 50 多个百分点），说明本机统计口径与官方并不一致
-     * （本机只覆盖 DSH 流量，且缓存读占绝对多数）。既然比率不可信，就只给绝对金额。
-     *
-     * 为什么单位用美刀：与上方 OpenCode Go 的额度口径统一（Go 的限额本身就是
-     * 美元定义的 —— 5 小时 = 月限额 20%、周 = 50%、月 = 100%）。
-     *
-     * 为什么只有「今天」一个值：额度是本机局域网外的订阅总量，换一台电脑跑 DSH
-     * 就无从得知那台机器花了多少，所以多窗口的本机金额没有可对照的意义；
-     * 「今天花了多少」是使用者唯一真正关心的、且本机完全可知的绝对值。
-     *
-     * @param props - `{ spend, multi }`，`spend` 是宿主快照里的字段；`multi`
-     *   表示配置了多个账号（金额是这些账号的合计）。
-     */
+    /** 旧宿主（没有分账号 today 字段）时的回退：只显示本机今日合计。 */
     function LocalSpendGroup({ spend, multi }) {
       // 三种异常都要各自成句，否则使用者看到空白会以为插件坏了：
       //   spend 为 null       → 宿主没算（统计失败或还没跑完）
@@ -494,6 +550,167 @@ window.__ModuleLoader__.load({
         React.createElement('div', { style: styles.hint }, t(multi ? 'localHintMulti' : 'localHint')),
       )
     }
+
+    const WINDOW_ROWS = [
+      ['rolling', 'window5h'],
+      ['weekly', 'weekly'],
+      ['monthly', 'monthly'],
+    ]
+
+    /**
+     * 当前选中账号的用量卡：
+     *   今天：我（优先取后台导出当前 key 的组）/ 其他人（同 workspace 其他账号导出组）/
+     *         后台今日合计；
+     *   5 小时、本周、本月：我（本机会话日志）/ 其他人 / 官方合计（按官方整数百分比估算）。
+     *
+     * 今日有导出时直接用官方导出组，避免把「本机日志攒批落盘」与「后台导出」的
+     * 时间差误算到其他人头上。没有导出权限时「今日其他人」明确显示 — 并说明原因，
+     * 绝不把缺失数据伪装成 $0。
+     */
+    function ChannelUsageCard({ account, active }) {
+      const today = account && account.today && typeof account.today === 'object' ? account.today : null
+      const localToday = today && today.local && typeof today.local === 'object' ? today.local : null
+      // v0.5.1 起 today.me 是展示用「我」（有导出时来自官方导出组）；旧快照退回 local。
+      const myToday =
+        today && today.me && typeof today.me === 'object'
+          ? today.me
+          : localToday
+      const others = today && today.others && typeof today.others === 'object' ? today.others : null
+      const officialToday =
+        today && today.official && typeof today.official === 'object' ? today.official : null
+      const windows =
+        account && account.windows && typeof account.windows === 'object' ? account.windows : null
+      const localAmount = myToday ? fmtUsd(myToday.costUsd) : '—'
+      const localTokens = myToday ? fmtTokens(myToday.tokens && myToday.tokens.total) : '—'
+      const othersAmount = others ? `≈${fmtUsd(others.costUsd)}` : '—'
+      const othersTokens = others ? `≈${fmtTokens(others.tokens && others.tokens.total)}` : '—'
+
+      const todayCells = [
+        React.createElement('span', { key: 'h0' }),
+        React.createElement('span', { key: 'h1', style: styles.colHead }, t('amount')),
+        React.createElement('span', { key: 'h2', style: styles.colHead }, t('tokens')),
+        React.createElement('span', { key: 'l0' }, `${t('localMe')} · ${t('localToday')}`),
+        React.createElement(
+          'span',
+          { key: 'l1', style: styles.num, title: tokenTitle(myToday) },
+          localAmount,
+        ),
+        React.createElement('span', { key: 'l2', style: styles.num }, `${localTokens} tok`),
+        React.createElement('span', { key: 'o0' }, `${t('others')} · ${t('localToday')}`),
+        React.createElement('span', { key: 'o1', style: styles.num }, othersAmount),
+        React.createElement('span', { key: 'o2', style: styles.num }, others ? `${othersTokens} tok` : '—'),
+      ]
+
+      let windowGrid = null
+      if (windows) {
+        const cells = [
+          React.createElement('span', { key: 'h0' }),
+          React.createElement('span', { key: 'h1', style: styles.colHead }, t('localMe')),
+          React.createElement('span', { key: 'h2', style: styles.colHead }, t('others')),
+          React.createElement('span', { key: 'h3', style: styles.colHead }, t('officialShort')),
+        ]
+        for (const [key, labelKey] of WINDOW_ROWS) {
+          const row = windows[key]
+          if (!row) {
+            cells.push(
+              React.createElement('span', { key: `${key}-label`, style: styles.windowLabel }, t(labelKey)),
+              React.createElement('span', { key: `${key}-local`, style: styles.num }, '—'),
+              React.createElement('span', { key: `${key}-others`, style: styles.num }, '—'),
+              React.createElement('span', { key: `${key}-official`, style: styles.officialTotal }, '—'),
+            )
+            continue
+          }
+          const percent = Number(row.percent)
+          const label = `${t(labelKey)}${Number.isFinite(percent) ? ` ${Math.round(percent)}%` : ''}`
+          const localBucket = row.local && typeof row.local === 'object' ? row.local : null
+          const localUsd =
+            localBucket && typeof localBucket.costUsd === 'number'
+              ? localBucket.costUsd
+              : typeof row.measuredUsd === 'number'
+                ? row.measuredUsd
+                : null
+          const othersUsd = typeof row.othersUsd === 'number' ? row.othersUsd : null
+          const officialUsd = typeof row.officialTotalUsd === 'number' ? row.officialTotalUsd : null
+          cells.push(
+            React.createElement('span', { key: `${key}-label`, style: styles.windowLabel }, label),
+            React.createElement(
+              'span',
+              { key: `${key}-local`, style: styles.num, title: tokenTitle(localBucket) },
+              fmtUsd(localUsd),
+            ),
+            React.createElement('span', { key: `${key}-others`, style: styles.num }, othersUsd === null ? '—' : `≈${fmtUsd(othersUsd)}`),
+            React.createElement(
+              'span',
+              { key: `${key}-official`, style: styles.officialTotal },
+              officialUsd === null ? '—' : `≈${fmtUsd(officialUsd)}`,
+            ),
+          )
+        }
+        windowGrid = React.createElement('div', { style: styles.windowGrid }, cells)
+      }
+
+      let note = null
+      if (account && account.status && account.status !== 'ok') {
+        note = statusText(account)
+      } else if (today && today.reason) {
+        note = exportReasonText(today.reason)
+      }
+
+      return React.createElement(
+        'div',
+        {
+          style: {
+            ...styles.channelCard,
+            ...(active
+              ? { borderColor: 'var(--dsw-alias-state-business-primary, #4a7cff)' }
+              : {}),
+          },
+        },
+        React.createElement(
+          'div',
+          { style: styles.channelHead },
+          React.createElement('span', { style: styles.channelName }, account.label || account.id),
+        ),
+        React.createElement('div', { style: styles.usageGrid }, todayCells),
+        officialToday
+          ? React.createElement(
+              'div',
+              { style: styles.todayOfficial },
+              `${t('officialToday')}：≈${fmtUsd(officialToday.costUsd)} · ${fmtTokens(officialToday.tokens && officialToday.tokens.total)} tok（${t('todayUtcHint')}）`,
+            )
+          : null,
+        note ? React.createElement('div', { style: styles.note }, note) : null,
+        windowGrid,
+      )
+    }
+
+    /**
+     * 当前选中账号的用量分组：跟随顶部账号标签切换，只展示一个账号，不再同时展开所有渠道。
+     * 旧宿主没有 today.local 字段时回退到旧的「本机今日花费」组件。
+     */
+    function ChannelUsageSection({ account, spend, multi }) {
+      const hasChannelUsage = Boolean(
+        account && account.today && typeof account.today === 'object' && account.today.local,
+      )
+      if (!hasChannelUsage) {
+        return React.createElement(LocalSpendGroup, {
+          spend,
+          multi,
+        })
+      }
+      return React.createElement(
+        'div',
+        { style: styles.section },
+        React.createElement(
+          'div',
+          { style: styles.groupTitle },
+          `${account.label || account.id} · ${t('channelTitle')}`,
+        ),
+        React.createElement(ChannelUsageCard, { account, active: true }),
+        React.createElement('div', { style: styles.hint }, t('channelHint')),
+      )
+    }
+
     /**
      * 错误边界：插件渲染或运行时抛错时兜底，避免拖垮 composer 整棵子树。
      *
@@ -738,8 +955,12 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        // 本机今日花费（美刀）：绝对值口径，与上方官方百分比并列但互不换算。
-        React.createElement(LocalSpendGroup, { spend: state ? state.spend : null, multi: accountList.length > 1 }),
+        // 跟随顶部账号标签：只显示当前选中账号的「我 / 其他人 / 官方总量估算」。
+        React.createElement(ChannelUsageSection, {
+          account: activeAccount,
+          spend: state ? state.spend : null,
+          multi: accountList.length > 1,
+        }),
 
         error !== null ? React.createElement('div', { style: { ...styles.err, marginTop: 10 } }, error) : null,
         React.createElement(

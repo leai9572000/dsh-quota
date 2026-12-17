@@ -1,82 +1,139 @@
 // dsh-quota — 宿主端（Host half）。
 //
-// 目的：在 Web GUI 里显示"当前所用大模型的订阅额度"与"今天花了多少美刀"。
+// 目的：在 Web GUI 里显示各 OpenCode Go 渠道的订阅额度，并把本机我的用量与
+// 「其他人」的用量分开估算。
 //
 // 数据来源（每条都可缺失，缺失即优雅降级，不报错、不阻塞）：
 //   OpenCode Go 额度 —— GET https://opencode.ai/zen/go/v1/usage
-//                  返回 rolling(5h) / weekly / monthly 三个窗口的 **整数** percent + resetsAt
-//                  鉴权：OPENCODE_API_KEY（Bearer）
-//                  （实测响应体只有 usage.<window>.{status,percent,resetsAt}；
-//                   没有按天数据：/usage/daily、/billing、/credits、/spend 均 404，
-//                   查询参数 window/granularity/period 一律被忽略。）
-//   DeepSeek 官方余额 —— GET https://api.deepseek.com/user/balance
-//                  返回余额（CNY/USD），用于按量付费的 d1 / deepseek 路线
-//                  鉴权：DEEPSEEK_API_KEY（Bearer）
-//   本机花费 —— spend.js 从本地会话日志按 DeepSeek V4.1 Flash 在 Go 上的单价计价，
-//              一次扫描同时给出今日 / 最近 5 小时 / 最近 7 天 / 本月四个窗口。
+//                  返回 rolling(5h) / weekly / monthly 三个窗口的整数 percent + resetsAt。
+//                  这是账号（workspace）级别的总额度消耗，鉴权用各账号的凭据。
+//   OpenCode 用量导出 —— GET https://opencode.ai/console/api/v2/usage/export?range=7d
+//                  需要 key 有 usage:read。按 UTC 日、成员/服务账号、模型给出精确
+//                  的 token 与 cost_usd；用于把「今日」后台总量拆成本机我 / 其他人。
+//                  只取 DeepSeek V4.1 Flash 的汇总数字，不把 CSV 明细交给浏览器。
+//   OpenCode 模型目录 —— GET https://opencode.ai/inference/go/v1/models
+//                  读取 DeepSeek V4.1 Flash 的 Go 月额度（当前 $100），用于把官方
+//                  整数百分比换算成估算美元；失败时回退到 $100。
+//   本机花费 —— spend.js 从本地会话日志（v4 / v3 / 旧格式）按 provider 路由归因，
+//              一次扫描同时给出每个账号的今日 / 5 小时 / 每周 / 本月统计。
 //
-// 关于小数位：上游百分比是整数，所以"5.7%"不可能直接来自上游。
-// 这里的做法是——用**本机实测金额 ÷ 窗口预算**得出真实小数（例如 $0.70/$12 = 5.9%），
-// 同时保留上游整数百分比作为权威锚点，两者一起展示，不做无意义的补零。
+// 拆分口径：
+//   官方窗口（5 小时 / 本周 / 本月）：
+//     本机我 = 本地 DSH 会话日志中走该账号 provider 路由的请求（按官方单价估算）；
+//     其他人 = 账号官方总量 − 本机我（整数百分比取整，故为估算）。
+//   今日（有 usage:read）：
+//     我 = 当前 key 对应服务账号/成员的导出组；其他人 = 同 workspace 其他组的导出；
+//     两者直接取官方数据，不再把「导出 − 日志」的落盘时差混进其他人。
+//   今日（没有 usage:read）：
+//     我 = 本机会话估算；今日其他人无法拆分（显示 — 并提示授权），窗口估算照常展示。
 //
-// 本机端点（只有相对路径，浏览器同源访问，不涉及任何第三方跨域请求）：
-//   GET  /__dsh-quota/state    读取缓存后的快照（必要时按 TTL 刷新）
-//   POST /__dsh-quota/refresh  强制刷新（忽略额度 TTL；花费 TTL 单独控制）
+// 本机端点（浏览器同源访问）：
+//   GET  /__dsh-quota/state    读取缓存快照（60 秒刷新）
+//   POST /__dsh-quota/refresh  强制刷新
 //
 // 安全边界：
-//   * API key 只在宿主进程中解析与使用，绝不进入任何响应体、日志或客户端代码；
-//   * 上游返回体只取出 percent / resetsAt / 余额字段，其余原样丢弃；
-//   * 上游失败只暴露粗粒度原因（无 key / 鉴权失败 / 上游错误 / 超时 / 结构不符），
-//     不回显上游响应正文。
+//   * API key 只在宿主进程中解析与使用，绝不进入响应体、日志或客户端代码；
+//   * 上游错误只暴露粗粒度状态，不回显原始响应体；导出 CSV 的用户名/明细不返回；
+//   * 浏览器端只访问本机同源端点。
 
-import { TRACKED_PROVIDERS, V41_WINDOW_BUDGET_USD, summarizeSpend } from './spend.js'
+import {
+  TRACKED_MODEL,
+  TRACKED_PROVIDERS,
+  V41_MONTHLY_ALLOWANCE_USD,
+  V41_WINDOW_FRACTIONS,
+  summarizeSpend,
+} from './spend.js'
 
 export const name = 'dsh-quota'
 
 /** 没有配置 accounts 时的旧单账号行为（`OPENCODE_API_KEY`）。 */
 const DEFAULT_ACCOUNTS = [{ id: 'default', label: '我的', credentialRef: 'OPENCODE_API_KEY' }]
 
+const PLAN_ALIASES = {
+  go: 'go',
+  'go-plus': 'go-plus',
+  plus: 'go-plus',
+  'go-teams': 'go-teams',
+  teams: 'go-teams',
+}
+
+/** 模型目录不可用时的兜底：Go 各计划下 DeepSeek V4.1 Flash 的月额度（美元）。 */
+const FALLBACK_MONTHLY_USAGE = { go: 100, 'go-plus': 200, 'go-teams': 105 }
+
 /**
  * 把 profile 里 `dsh-quota` 的配置归一成可用账号列表。
  *
  * 配置面（全部可选，配置在 profile 的 cordis.patch.yml 的 dsh-quota 行里）：
- *   accounts: [{ id, label, credentialRef, provider? }]
+ *   accounts: [{ id, label, credentialRef, provider?, plan?, monthlyAllowanceUsd? }]
  *   defaultAccountId: string
  *
  * 没有 accounts 时与旧版一样，只读 `OPENCODE_API_KEY`。
  * 缺 id / 缺 credentialRef / 重复 id 的条目直接跳过；跳过之后没有可用账号时
  * 回退到默认账号，避免一条配置笔误让整个额度面板消失。
  *
+ * `provider` 是本地 DSH 路由名，用来把会话日志里的用量归到该账号。`plan` 可选
+ * `go` / `go-plus` / `go-teams`（默认 go），`monthlyAllowanceUsd` 可覆盖官方目录里的
+ * 月额度金额，适配未来套餐调整。
+ *
  * @param config - dsh-quota 行的原始配置。
  * @returns `{ accounts, defaultAccountId, trackedProviders }`。
  */
 function resolveQuotaConfig(config) {
   const accounts = []
+  const seen = new Set()
   const rawAccounts = config && Array.isArray(config.accounts) ? config.accounts : null
   if (rawAccounts !== null) {
     for (const raw of rawAccounts) {
       if (!raw || typeof raw !== 'object') continue
       const id = typeof raw.id === 'string' ? raw.id.trim() : ''
       const credentialRef = typeof raw.credentialRef === 'string' ? raw.credentialRef.trim() : ''
-      if (!id || !credentialRef) continue
-      if (accounts.some((account) => account.id === id)) continue
+      if (!id || !credentialRef || seen.has(id)) continue
+      seen.add(id)
       const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : id
-      const account = { id, label, credentialRef }
-      if (typeof raw.provider === 'string' && raw.provider.trim()) account.provider = raw.provider.trim()
+      const account = { id, label, credentialRef, providers: [] }
+      if (typeof raw.provider === 'string' && raw.provider.trim()) {
+        account.provider = raw.provider.trim()
+        account.providers.push(account.provider)
+      }
+      if (typeof raw.plan === 'string' && raw.plan.trim()) {
+        account.plan = PLAN_ALIASES[raw.plan.trim()] || raw.plan.trim()
+      }
+      const allowance = Number(raw.monthlyAllowanceUsd)
+      if (Number.isFinite(allowance) && allowance > 0) account.monthlyAllowanceUsd = allowance
       accounts.push(account)
     }
   }
-  if (accounts.length === 0) accounts.push({ ...DEFAULT_ACCOUNTS[0] })
+  if (accounts.length === 0) {
+    accounts.push({ ...DEFAULT_ACCOUNTS[0], providers: [] })
+  }
 
   const wanted = config && typeof config.defaultAccountId === 'string' ? config.defaultAccountId : null
   const defaultAccountId = accounts.some((account) => account.id === wanted) ? wanted : accounts[0].id
+  const defaultAccount = accounts.find((account) => account.id === defaultAccountId) || accounts[0]
 
-  // 本机花费仍归到 OpenCode Go 的 V4.1 Flash 路由；把各账号声明的 provider 路由
-  // 也并进跟踪集合，否则第二个账号的流量会被漏算。
-  const tracked = new Set(TRACKED_PROVIDERS)
-  for (const account of accounts) if (account.provider) tracked.add(account.provider)
+  // 本机流量归因：优先按每个账号显式声明的 provider；没有任何 provider 时回到旧版
+  // 默认跟踪集合。旧路由 opencode-go-v41 没有显式归属时并到 opencode-go 那个账号，
+  // 避免升级后历史会话的金额突然消失。
+  const claimed = new Set()
+  for (const account of accounts) for (const provider of account.providers) claimed.add(provider)
+  if (claimed.size === 0) {
+    defaultAccount.providers.push(...TRACKED_PROVIDERS)
+    for (const provider of TRACKED_PROVIDERS) claimed.add(provider)
+  } else {
+    for (const provider of TRACKED_PROVIDERS) {
+      if (claimed.has(provider)) continue
+      let target = null
+      if (provider === 'opencode-go-v41') {
+        target = accounts.find((account) => account.provider === 'opencode-go') || null
+      }
+      if (!target && defaultAccount.providers.length === 0) target = defaultAccount
+      if (!target) continue
+      target.providers.push(provider)
+      claimed.add(provider)
+    }
+  }
 
-  return { accounts, defaultAccountId, trackedProviders: [...tracked] }
+  return { accounts, defaultAccountId, trackedProviders: [...claimed] }
 }
 
 /**
@@ -84,20 +141,18 @@ function resolveQuotaConfig(config) {
  * 这样即使服务缺失插件也只是空转，不会让整个 web 启动检查失败。
  *
  * connection 是**信任栅栏**依赖：自 0.3.0 起自定义路由先用它的
- * requestRejection(req) 拒绝伪造 Host/Origin 与未认证请求。官方插件
- * （dsh-host-open-in-app）同样声明这个依赖，这里保持一致。
- * 注意：声明了不等于运行时一定有 —— rejected() 对缺失仍是 fail-open。
+ * requestRejection(req) 拒绝伪造 Host/Origin 与未认证请求。
  */
 export const inject = ['connection']
 
 const ROUTE_PREFIX = '/__dsh-quota'
 const CACHE_TTL_MS = 60 * 1000
-/** 花费统计要解压会话日志，比额度接口贵，单独用更长的 TTL。 */
-const SPEND_TTL_MS = 5 * 60 * 1000
 const UPSTREAM_TIMEOUT_MS = 12 * 1000
 
 const OPENCODE_USAGE_URL = 'https://opencode.ai/zen/go/v1/usage'
-const DEEPSEEK_BALANCE_URL = 'https://api.deepseek.com/user/balance'
+const USAGE_EXPORT_URL = 'https://opencode.ai/console/api/v2/usage/export?range=7d'
+const CONSOLE_ME_URL = 'https://opencode.ai/console/api/v2/me'
+const MODEL_CATALOG_URL = 'https://opencode.ai/inference/go/v1/models'
 
 // --- 小工具 ------------------------------------------------------------------
 
@@ -159,28 +214,19 @@ function percentOrNull(value) {
 /** 把上游错误统一成粗粒度状态，避免把响应正文带到客户端。 */
 function classifyFailure(response) {
   if (response.status === 401 || response.status === 403) {
-    return { status: 'unauthorized', httpStatus: response.status }
+    return { status: 'unauthorized', httpStatus: response.status, httpCode: response.status }
   }
-  return { status: 'upstream-error', httpStatus: response.status }
+  return { status: 'upstream-error', httpStatus: response.status, httpCode: response.status }
 }
 
 function classifyThrow(error) {
   const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
-  return { status: timedOut ? 'timeout' : 'unreachable' }
+  return { status: timedOut ? 'timeout' : 'unreachable', httpCode: null }
 }
 
 /**
- * 从响应体里提炼「业务层错误」（移植自 dsh-whale-widget 的 apiBusinessError）。
- *
- * 为什么必须看：有些额度/余额接口在鉴权失败或未订阅时**仍返回 HTTP 200**，
- * 真正的错误在 body 里（如智谱的「当前用户不存在 coding plan」）。
- * 只看 res.ok 会把这种情况当成成功，再把缺失的字段当成“结构不符”，
- * 使用者拿到的提示就完全跑偏了。
- *
- * 安全约束：只回显一小段厂商错误文本（截断到 120 字），不回显完整响应体。
- *
- * @param data - 已解析的响应体。
- * @returns 错误描述；无业务错误时返回空串。
+ * 从响应体里提炼「业务层错误」（有些额度接口失败时仍返回 HTTP 200）。
+ * 只回显一小段厂商错误文本（截断到 120 字），不回显完整响应体。
  */
 function businessError(data) {
   if (!data || typeof data !== 'object') return ''
@@ -198,98 +244,99 @@ function businessError(data) {
   return ''
 }
 
-// --- 上游：OpenCode Go 额度 ---------------------------------------------------
-
-/**
- * 从官方 `usage.<window>` 里只抽出对齐本机统计所需的两样东西。
- *
- * 为什么不直接用整个 raw：后续代码会把它整个传给 normalizeWindow，
- * 这里只负责给 summarizeSpend 提供 { resetsAt } 用于反推窗口起点。
- *
- * @param raw - 上游 `usage.<window>` 对象。
- * @returns `{ resetsAt }`；结构不符时返回 null。
- */
-function readOfficialWindow(raw) {
-  if (!raw || typeof raw !== 'object') return null
-  const resetsAt = isoOrNull(raw.resetsAt)
-  return resetsAt === null ? null : { resetsAt }
+function roundUsd(value) {
+  return Number(value.toFixed(6))
 }
 
+// --- 模型目录：额度预算 --------------------------------------------------------
+
+let modelCatalogCache = null // { at, ttl, value }
+const MODEL_CATALOG_OK_TTL_MS = 6 * 60 * 60 * 1000
+const MODEL_CATALOG_FAIL_TTL_MS = 5 * 60 * 1000
+
 /**
- * 把一个窗口归一化，并附上本地实测金额（上游只给整数百分比，金额来自 spend.js）。
- *
- * @param raw - 上游 `usage.<window>` 对象。
- * @param local - 该窗口的本机统计（可为 undefined）。
- * @returns 归一化窗口，或 null（结构不符）。
+ * 读取各 Go 计划下 V4.1 Flash 的月额度（美元）。公开模型目录不可用时回退默认值。
+ * 只缓存两级字段，不保留整份目录。
  */
-function normalizeWindow(raw, local, latestEventAt) {
+async function readMonthlyUsageByPlan(ctx) {
+  if (modelCatalogCache !== null && Date.now() - modelCatalogCache.at < modelCatalogCache.ttl) {
+    return modelCatalogCache.value
+  }
+  let value = { ...FALLBACK_MONTHLY_USAGE }
+  let ttl = MODEL_CATALOG_FAIL_TTL_MS
+  try {
+    const response = await fetch(MODEL_CATALOG_URL, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+    if (response.ok) {
+      const payload = await response.json()
+      const list = Array.isArray(payload)
+        ? payload
+        : payload && Array.isArray(payload.data)
+          ? payload.data
+          : payload && Array.isArray(payload.models)
+            ? payload.models
+            : null
+      const model = list ? list.find((item) => item && item.id === TRACKED_MODEL) : null
+      const raw = model && model.go && model.go.monthly_usage
+      if (raw && typeof raw === 'object') {
+        const next = {}
+        for (const [plan, amount] of Object.entries(raw)) {
+          const numeric = Number(amount)
+          if (amount !== null && Number.isFinite(numeric) && numeric > 0) next[plan] = numeric
+        }
+        if (Object.keys(next).length > 0) {
+          value = next
+          ttl = MODEL_CATALOG_OK_TTL_MS
+        }
+      }
+    }
+  } catch {
+    /* 网络失败走默认值 */
+  }
+  modelCatalogCache = { at: Date.now(), ttl, value }
+  return value
+}
+
+function resolveMonthlyAllowance(account, usageByPlan) {
+  if (Number.isFinite(account.monthlyAllowanceUsd) && account.monthlyAllowanceUsd > 0) {
+    return account.monthlyAllowanceUsd
+  }
+  const plan = account.plan || 'go'
+  const fromCatalog = usageByPlan && usageByPlan[plan]
+  if (Number.isFinite(fromCatalog) && fromCatalog > 0) return fromCatalog
+  return V41_MONTHLY_ALLOWANCE_USD
+}
+
+// --- 上游：OpenCode Go 额度 ---------------------------------------------------
+
+/** 把上游 `usage.<window>` 归一化；结构不符返回 null。 */
+function normalizeOfficialWindow(raw) {
   if (!raw || typeof raw !== 'object') return null
   const percent = percentOrNull(raw.percent)
   if (percent === null) return null
-
-  const budgetUsd = typeof local === 'object' && local !== null ? local.budgetUsd : null
-  const measuredUsd = typeof local === 'object' && local !== null ? local.costUsd : null
-
-  // 本机统计的数据滞后分钟数：会话日志是攒批落盘的，正在进行中的会话
-  // 最新数据可能落后几分钟到几十分钟。滞后明显时，本机金额只能当参考，
-  // 不能拿来质疑官方百分比。
-  const lagMinutes =
-    typeof latestEventAt === 'number' && latestEventAt > 0
-      ? Math.max(0, Math.round((Date.now() - latestEventAt) / 60000))
-      : null
-  // 滞后超过 10 分钟就认为本机数字已经不可靠（滚动 5 小时窗口尤其敏感）。
-  const localStale = lagMinutes !== null && lagMinutes > 10
   return {
-    /** 上游给的整数百分比：权威值。 */
     percent,
     resetsAt: isoOrNull(raw.resetsAt),
     status: typeof raw.status === 'string' ? raw.status : null,
-    /** 本机实测金额（美元）。 */
-    measuredUsd,
-    budgetUsd,
-    /**
-     * 本机实测金额÷预算得出的参考百分比（仅用于 autoPickSource 的同口径比较）。
-     *
-     * ⚠️ 不用于界面展示：预算基数（$12/$30/$60）与官方口径对不上，这个数字
-     * 看着精确但并不准。界面百分比一律用上游官方整数，金额另外单独展示。
-     */
-    measuredPercent:
-      typeof measuredUsd === 'number' && typeof budgetUsd === 'number' && budgetUsd > 0
-        ? Number(((measuredUsd / budgetUsd) * 100).toFixed(1))
-        : null,
-    /** 本机统计窗口的起算时间（ISO）；用于向使用者解释口径对齐到哪一天。 */
-    sinceAt: typeof local === 'object' && local !== null && typeof local.since === 'string'
-      ? local.since
-      : null,
-    /** 本机统计相对当前时刻滞后多少分钟；null 表示没有本机数据。 */
-    lagMinutes,
-    /** 本机数据是否已滞后到不宜作为精确值展示。 */
-    localStale,
   }
 }
 
 /**
- * 读取 OpenCode Go 的订阅额度。没有 key 时返回 `no-credential`，不抛错。
+ * 读取一个账号的 OpenCode Go 额度。只取 percent / resetsAt / status。
  *
- * @param ctx - cordis 上下文。
- * @param spend - 本机花费统计（可能为 null）。
- * @param credentialRef - 这个账号的凭据引用名（缺省沿用旧版 OPENCODE_API_KEY）。
- * @param trackedProviders - 本机花费统计跟踪的 provider 路由。
- * @returns 快照对象（永远带 `status` 字段）。
+ * @param apiKey - 凭据值（绝不外传）。
+ * @returns `{ status:'ok', windows }` 或失败状态。
  */
-async function readOpenCodeGo(ctx, spend, credentialRef = 'OPENCODE_API_KEY', trackedProviders = TRACKED_PROVIDERS) {
-  const apiKey = await resolveSecret(ctx, credentialRef)
-  if (apiKey === undefined) {
-    return { status: 'no-credential', credentialRef }
-  }
-
+async function fetchGoUsage(apiKey) {
   let response
   try {
     response = await fetch(OPENCODE_USAGE_URL, {
       headers: {
         authorization: `Bearer ${apiKey}`,
         accept: 'application/json',
-        // Go 官方要求编码代理流量带自己的会话标识（见 docs/go 的 "Where can I use it?"）。
+        // Go 官方要求编码代理流量带自己的会话标识。
         'x-opencode-session': 'dsh-quota/dsh',
       },
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
@@ -307,176 +354,460 @@ async function readOpenCodeGo(ctx, spend, credentialRef = 'OPENCODE_API_KEY', tr
     return { status: 'bad-payload' }
   }
 
-  // HTTP 200 也可能是业务错误（key 失效 / 未订阅），先把它识别出来。
   const bizError = businessError(payload)
-  if (bizError) return { status: 'upstream-error', httpStatus: 200, detail: bizError }
+  if (bizError) return { status: 'upstream-error', httpStatus: 200, httpCode: 200, detail: bizError }
 
   const usage = payload && typeof payload === 'object' ? payload.usage : undefined
   if (!usage || typeof usage !== 'object') return { status: 'bad-payload' }
 
-  // 先抽出官方的三个窗口（含 resetsAt），再用它们去对齐本机统计的起算时间。
-  // 顺序很关键：官方 weekly 是自然周、monthly 是自然月，而本机原先用滑动 7 天 /
-  // 本地月初 —— 口径不同导致本机 weekly 多算了 6.6 天（对官方 3% 报 56.4%）。
-  const officialWindows = {
-    rolling: readOfficialWindow(usage.rolling),
-    weekly: readOfficialWindow(usage.weekly),
-    monthly: readOfficialWindow(usage.monthly),
-  }
-
-  // 本机统计需要按官方起算点重算，所以这里传入 officialWindows。
-  // 注意：调用方传进来的 spend 是按旧阈值算的，必须重算而不是复用，
-  // 否则 weekly 对齐到自然周后金额仍然是旧口径的值。
-  const measured = measureWindows(
-    summarizeSpend({ officialWindows, trackedProviders }),
-  )
-  const latestEventAt = spend && typeof spend.latestEventAt === 'number' ? spend.latestEventAt : null
   const windows = {
-    rolling: normalizeWindow(usage.rolling, measured.rolling, latestEventAt),
-    weekly: normalizeWindow(usage.weekly, measured.weekly, latestEventAt),
-    monthly: normalizeWindow(usage.monthly, measured.monthly, latestEventAt),
+    rolling: normalizeOfficialWindow(usage.rolling),
+    weekly: normalizeOfficialWindow(usage.weekly),
+    monthly: normalizeOfficialWindow(usage.monthly),
   }
   if (windows.rolling === null && windows.weekly === null && windows.monthly === null) {
     return { status: 'bad-payload' }
   }
+  return { status: 'ok', windows }
+}
 
+// --- 上游：用量导出（今日按人/服务账号拆分） ----------------------------------
+
+function emptyTotals() {
   return {
-    status: 'ok',
-    windows,
-    // 金额与单价都只针对 V4.1 Flash，界面按这个口径展示。
-    pricing: { model: 'deepseek-v4.1-flash', budgets: V41_WINDOW_BUDGET_USD, source: 'docs' },
+    costUsd: 0,
+    requests: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   }
 }
 
-/**
- * 把本机四个窗口映射到上游的三个窗口名，并带上各自的预算。
- *
- * 本机的 weekly 用"最近 7 天"，monthly 用"本月 1 日至今"，
- * 与上游的重置口径不完全一致，所以只作为小数位的来源，整数百分比仍以上游为准。
- *
- * @param spend - summarizeSpend 的结果，或 null。
- * @returns `{ rolling, weekly, monthly }`，每项为 `{ costUsd, budgetUsd }` 或 null。
- */
-function measureWindows(spend) {
-  if (!spend || typeof spend !== 'object') return { rolling: null, weekly: null, monthly: null }
-  const pick = (bucket, budget) =>
-    bucket && typeof bucket.costUsd === 'number'
-      ? { costUsd: bucket.costUsd, budgetUsd: budget, since: bucket.since }
-      : null
-  return {
-    rolling: pick(spend.rolling5h, V41_WINDOW_BUDGET_USD.rolling),
-    weekly: pick(spend.weekly, V41_WINDOW_BUDGET_USD.weekly),
-    monthly: pick(spend.monthly, V41_WINDOW_BUDGET_USD.monthly),
-  }
+function finalizeTotals(totals) {
+  const tokens = totals.tokens
+  tokens.total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite
+  return totals
 }
 
-// --- 上游：DeepSeek 余额 ------------------------------------------------------
+function addTotals(target, source) {
+  target.costUsd += source.costUsd
+  target.requests += source.requests
+  target.tokens.input += source.tokens.input
+  target.tokens.output += source.tokens.output
+  target.tokens.cacheRead += source.tokens.cacheRead
+  target.tokens.cacheWrite += source.tokens.cacheWrite
+  return target
+}
+
+/** 官方总量 − 本机估算，逐项夹到 0（日志/导出有延迟时可能暂时为负）。 */
+function differenceTotals(official, local) {
+  const result = emptyTotals()
+  result.costUsd = Math.max(0, official.costUsd - (Number(local.costUsd) || 0))
+  result.requests = Math.max(0, official.requests - (Number(local.attempts) || 0))
+  const localTokens = local.tokens || {}
+  result.tokens.input = Math.max(0, official.tokens.input - (Number(localTokens.input) || 0))
+  result.tokens.output = Math.max(0, official.tokens.output - (Number(localTokens.output) || 0))
+  result.tokens.cacheRead = Math.max(0, official.tokens.cacheRead - (Number(localTokens.cacheRead) || 0))
+  result.tokens.cacheWrite = Math.max(0, official.tokens.cacheWrite - (Number(localTokens.cacheWrite) || 0))
+  return finalizeTotals(result)
+}
+
+/** 极简 CSV 解析：支持双引号字段、转义双引号、CRLF。 */
+function parseCsv(text) {
+  const rows = []
+  let row = []
+  let field = ''
+  let quoted = false
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index]
+    if (quoted) {
+      if (ch === '"') {
+        if (text[index + 1] === '"') {
+          field += '"'
+          index += 1
+        } else {
+          quoted = false
+        }
+      } else {
+        field += ch
+      }
+    } else if (ch === '"') {
+      quoted = true
+    } else if (ch === ',') {
+      row.push(field)
+      field = ''
+    } else if (ch === '\n') {
+      row.push(field)
+      rows.push(row)
+      row = []
+      field = ''
+    } else if (ch !== '\r') {
+      field += ch
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field)
+    rows.push(row)
+  }
+  if (rows.length > 0 && rows[0].length > 0) rows[0][0] = rows[0][0].replace(/^\uFEFF/, '')
+  return rows
+}
+
+function utcDateString(now) {
+  return new Date(now).toISOString().slice(0, 10)
+}
 
 /**
- * 读取 DeepSeek 官方账号余额。注意这是按量付费余额，不是订阅额度。
+ * 解析用量导出 CSV，仅保留当天的 DeepSeek V4.1 Flash 行并聚合成：
+ *   all    —— 整个 workspace 当日总计
+ *   groups —— 按成员/服务账号分组的当日总计（仅数字，不保留邮箱或姓名）
  *
- * @param ctx - cordis 上下文。
- * @returns 快照对象（永远带 `status` 字段）。
+ * @param text - CSV 文本。
+ * @param now - 当前时间（epoch 毫秒）。
  */
-async function readDeepSeekBalance(ctx) {
-  const apiKey = await resolveSecret(ctx, 'DEEPSEEK_API_KEY')
-  if (apiKey === undefined) {
-    return { status: 'no-credential', credentialRef: 'DEEPSEEK_API_KEY' }
-  }
+function summarizeExportToday(text, now) {
+  const rows = parseCsv(text)
+  if (rows.length === 0) return { status: 'bad-payload' }
+  const header = rows[0]
+  const col = Object.fromEntries(header.map((name, index) => [name, index]))
+  const needed = [
+    'day', 'user_type', 'user_id', 'provider', 'model', 'requests',
+    'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_5m_tokens',
+    'cache_write_1h_tokens', 'cost_usd',
+  ]
+  if (needed.some((name) => col[name] === undefined)) return { status: 'bad-payload' }
 
+  const day = utcDateString(now)
+  const all = emptyTotals()
+  const groups = new Map()
+  for (const row of rows.slice(1)) {
+    if (row.length <= 1 || row[col.day] !== day) continue
+    if (row[col.model] !== TRACKED_MODEL) continue
+    if (!String(row[col.provider] || '').startsWith('opencode-go')) continue
+    const cost = Number(row[col.cost_usd])
+    const requests = Number(row[col.requests]) || 0
+    const input = Number(row[col.input_tokens]) || 0
+    const output = Number(row[col.output_tokens]) || 0
+    const cacheRead = Number(row[col.cache_read_tokens]) || 0
+    const cacheWrite = (Number(row[col.cache_write_5m_tokens]) || 0) + (Number(row[col.cache_write_1h_tokens]) || 0)
+    if (!Number.isFinite(cost)) continue
+    const bucket = emptyTotals()
+    bucket.costUsd = cost
+    bucket.requests = requests
+    bucket.tokens.input = input
+    bucket.tokens.output = output
+    bucket.tokens.cacheRead = cacheRead
+    bucket.tokens.cacheWrite = cacheWrite
+    addTotals(all, bucket)
+    const key = `${row[col.user_type]}:${row[col.user_id]}`
+    if (!groups.has(key)) {
+      groups.set(key, {
+        userType: row[col.user_type],
+        userId: row[col.user_id],
+        totals: emptyTotals(),
+      })
+    }
+    addTotals(groups.get(key).totals, bucket)
+  }
+  finalizeTotals(all)
+  for (const group of groups.values()) finalizeTotals(group.totals)
+  return { status: 'ok', day, all, groups: [...groups.values()] }
+}
+
+/**
+ * 读取一个账号所属 workspace 的今日用量导出。没开通 usage:read 时返回粗粒度状态。
+ *
+ * @param apiKey - 凭据值（绝不外传）。
+ * @param now - 当前时间（epoch 毫秒）。
+ */
+async function fetchUsageExport(apiKey, now) {
   let response
   try {
-    response = await fetch(DEEPSEEK_BALANCE_URL, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+    response = await fetch(USAGE_EXPORT_URL, {
+      headers: { authorization: `Bearer ${apiKey}`, accept: 'text/csv, application/json' },
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     })
   } catch (error) {
     return classifyThrow(error)
   }
 
-  if (!response.ok) return classifyFailure(response)
+  if (!response.ok) {
+    let code = ''
+    try {
+      const payload = await response.json()
+      if (payload && payload.error && typeof payload.error.code === 'string') code = payload.error.code
+    } catch {
+      /* 非 JSON 错误不解析 */
+    }
+    if (response.status === 403 && code === 'missing_scope') return { status: 'missing-scope' }
+    if (response.status === 401 || response.status === 403) return { status: 'unauthorized' }
+    return { status: 'upstream-error', httpStatus: response.status }
+  }
 
-  let payload
+  let text
   try {
-    payload = await response.json()
+    text = await response.text()
   } catch {
     return { status: 'bad-payload' }
   }
-
-  // 同上：HTTP 200 也可能是业务错误（如 key 无效但接口仍回 200）。
-  const bizError = businessError(payload)
-  if (bizError) return { status: 'upstream-error', httpStatus: 200, detail: bizError }
-
-  const infos = payload && Array.isArray(payload.balance_infos) ? payload.balance_infos : null
-  if (infos === null) return { status: 'bad-payload' }
-
-  return {
-    status: 'ok',
-    isAvailable: payload.is_available === true,
-    // 只保留币种与余额字符串，丢弃上游其余字段。
-    balances: infos
-      .filter((row) => row && typeof row.currency === 'string')
-      .map((row) => ({
-        currency: row.currency,
-        total: typeof row.total_balance === 'string' ? row.total_balance : null,
-      })),
-  }
+  return summarizeExportToday(text, now)
 }
 
-// --- 快照缓存 ----------------------------------------------------------------
-
-let cache = null // { at: number, body: object }
-let inflight = null
-let spendCache = null // { at: number, value: object }
-
 /**
- * 取本机花费统计（带 5 分钟 TTL）。
- *
- * ⚠️ v0.3.0 曾默认关闭（界面不展示本机金额），v0.3.1 起重新启用：
- * 面板新增「本机今日花费」一行，用美刀展示本机今天的实际花费。
- *
- * 单次要同步解压约 50 个会话日志，实测阻塞约 800ms，所以靠 5 分钟 TTL
- * 挡住绝大多数调用，只有 TTL 过期或用户点「刷新」才会重算。
- *
- * 只回传「今天」一个窗口：面板只需要今日金额（多窗口的本机值其它电脑无从得知，
- * 没有对照意义），少传三个窗口也省一点序列化开销。
- *
- * @param force - 是否忽略 TTL。
- * @param trackedProviders - 本机花费计入的 provider 路由（各已配置账号的并集）。
- * @returns `{ today, latestEventAt }`；失败或没有数据时返回 null。
+ * 识别当前 key 对应的成员/服务账号身份，用来在导出里区分「自己的 key」与
+ * workspace 里的其他服务账号。只返回 id 类型，不保留邮箱、姓名或 workspace 名称。
  */
-function readSpend(force, trackedProviders) {
-  if (!force && spendCache !== null && Date.now() - spendCache.at < SPEND_TTL_MS) {
-    return spendCache.value
-  }
-
+async function readExportIdentity(apiKey) {
   try {
-    const all = summarizeSpend({ trackedProviders })
-    const value = { today: all.today, latestEventAt: all.latestEventAt }
-    spendCache = { at: Date.now(), value }
-    return value
+    const response = await fetch(CONSOLE_ME_URL, {
+      headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+    if (!response.ok) return null
+    const payload = await response.json()
+    const credential = payload && payload.credential
+    if (!credential || typeof credential !== 'object') return null
+    if (credential.kind === 'service_key' && credential.service_account && credential.service_account.id) {
+      return { userType: 'service_account', userId: String(credential.service_account.id) }
+    }
+    if (credential.kind === 'personal_key' && credential.user && credential.user.id) {
+      return { userType: 'member', userId: String(credential.user.id) }
+    }
+    return null
   } catch {
     return null
   }
 }
 
+function cloneTotals(source) {
+  return {
+    costUsd: source.costUsd,
+    requests: source.requests,
+    tokens: { ...source.tokens },
+  }
+}
+
 /**
- * 组装一次完整快照（上游两项并发，花费统计本地同步完成）。
+ * 把导出的 workspace 当日总量按身份拆成「当前 key 自己的服务账号/成员」和
+ * 「同 workspace 的其他账号」。
  *
- * @param ctx - cordis 上下文。
- * @param route - 客户端报告的当前路由，仅用于回显排查。
- * @param forceSpend - 是否强制重算本机花费。
- * @param quota - {@link resolveQuotaConfig} 的结果（账号列表、默认账号、跟踪路由）。
- * @returns 快照响应体。
+ * 为什么今日不再用「自己的导出组 − 本机会话估算」：会话日志是攒批落盘的，
+ * 官方导出更新比日志早几十秒到几分钟，差额会被错误地塞进「其他人」。
+ * 用户要的是能对得上后台的整数/小数，因此今日直接把当前 key 的导出组作为「我」，
+ * 其他组作为「其他人」；会话日志仍用于没有导出的账号和官方窗口估算。
+ *
+ * @returns `{ me, others }`；没有身份信息时返回 null。
  */
-async function buildSnapshot(ctx, route, forceSpend, quota) {
-  // 本机今日花费：带 5 分钟 TTL，只有 TTL 过期或用户点刷新才会重算（约 800ms）。
-  const spend = readSpend(forceSpend === true, quota.trackedProviders)
-  const results = await Promise.all(
-    quota.accounts.map((account) =>
-      readOpenCodeGo(ctx, spend, account.credentialRef, quota.trackedProviders),
-    ),
-  )
-  const accounts = quota.accounts.map((account, index) => ({ ...account, ...results[index] }))
+function splitTodayByIdentity(exported, identity) {
+  if (!identity) return null
+  let me = null
+  const others = emptyTotals()
+  for (const group of exported.groups) {
+    if (group.userType === identity.userType && group.userId === identity.userId) {
+      me = group.totals
+    } else {
+      addTotals(others, group.totals)
+    }
+  }
+  return { me, others: finalizeTotals(others) }
+}
+
+/** 统一成客户端展示用的浅副本，避免共享导出对象导致后续累加串账。 */
+function asDisplayTotals(totals, source) {
+  return {
+    ...cloneTotals(totals),
+    costUsd: roundUsd(totals.costUsd),
+    estimated: true,
+    source,
+  }
+}
+
+/**
+ * 拉取一个账号的官方接口：额度窗口 + 今日导出 + 导出身份。
+ * 所有请求并发发出；凭据只在宿主内使用。
+ */
+async function fetchOfficialAccount(ctx, account, now) {
+  const apiKey = await resolveSecret(ctx, account.credentialRef)
+  if (apiKey === undefined) {
+    return { usage: { status: 'no-credential' }, exported: { status: 'no-credential' }, identity: null }
+  }
+  const [usage, exported] = await Promise.all([
+    fetchGoUsage(apiKey),
+    fetchUsageExport(apiKey, now),
+  ])
+  const identity = exported.status === 'ok' ? await readExportIdentity(apiKey) : null
+  return { usage, exported, identity }
+}
+
+// --- 快照组装 ----------------------------------------------------------------
+
+const WINDOW_TO_LOCAL = { rolling: 'rolling5h', weekly: 'weekly', monthly: 'monthly' }
+
+/** 日志统计失败时的零桶，保证客户端永远能拿到同形状的数据。 */
+function emptyLocalBucket() {
+  return {
+    since: null,
+    costUsd: 0,
+    attempts: 0,
+    peakAttempts: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, total: 0 },
+  }
+}
+
+function emptyLocalStats() {
+  return {
+    today: emptyLocalBucket(),
+    todayUtc: emptyLocalBucket(),
+    rolling5h: emptyLocalBucket(),
+    weekly: emptyLocalBucket(),
+    monthly: emptyLocalBucket(),
+  }
+}
+
+function buildToday(exported, identity, local) {
+  const today = {
+    local: local.today,
+    localUtc: local.todayUtc,
+    // 展示用「我」：默认为本地会话估算；有后台导出时改用当前 key 的导出组。
+    me: local.today,
+    meSource: 'session',
+    official: null,
+    others: null,
+    officialDate: exported.status === 'ok' ? exported.day : null,
+    reason: exported.status === 'ok' ? null : exported.status,
+  }
+  if (exported.status !== 'ok') return today
+
+  today.official = { ...asDisplayTotals(exported.all, 'export'), since: local.today.since }
+  const split = splitTodayByIdentity(exported, identity)
+  if (split) {
+    if (split.me) {
+      today.me = {
+        ...asDisplayTotals(split.me, 'export'),
+        since: local.today.since,
+        attempts: split.me.requests,
+      }
+      today.meSource = 'export'
+      today.others = asDisplayTotals(split.others, 'export')
+    } else {
+      // 当前 key 今日在导出里还没有行：其余账号仍可精确归到「其他人」，
+      // 「我」先保留会话日志估算，等下一次刷新导出就会补齐。
+      today.others = asDisplayTotals(split.others, 'export')
+    }
+  } else {
+    // 极少数拿不到 key 身份的旧接口情况：退回「整个 workspace − 本机（UTC 日）」。
+    today.others = asDisplayTotals(differenceTotals(exported.all, local.todayUtc), 'estimate')
+  }
+  return today
+}
+
+function buildWindows(usage, local, monthlyAllowanceUsd) {
+  if (!usage || usage.status !== 'ok' || !usage.windows) return null
+  const windows = {}
+  for (const [windowName, localKey] of Object.entries(WINDOW_TO_LOCAL)) {
+    const raw = usage.windows[windowName]
+    if (!raw) {
+      windows[windowName] = null
+      continue
+    }
+    const bucket = local[localKey]
+    const allowanceUsd = roundUsd(monthlyAllowanceUsd * V41_WINDOW_FRACTIONS[windowName])
+    const officialTotalUsd = roundUsd((allowanceUsd * raw.percent) / 100)
+    windows[windowName] = {
+      percent: raw.percent,
+      resetsAt: raw.resetsAt,
+      status: raw.status,
+      // 旧客户端兼容字段
+      measuredUsd: bucket.costUsd,
+      budgetUsd: allowanceUsd,
+      measuredPercent:
+        allowanceUsd > 0 ? Number(((bucket.costUsd / allowanceUsd) * 100).toFixed(1)) : null,
+      since: bucket.since,
+      // 新统计：本机 / 官方总量估算 / 其他人估算
+      local: bucket,
+      allowanceUsd,
+      officialTotalUsd,
+      othersUsd: roundUsd(Math.max(0, officialTotalUsd - bucket.costUsd)),
+      localExceedsOfficial: bucket.costUsd > officialTotalUsd + 0.000001,
+    }
+  }
+  return windows
+}
+
+function buildAccount(account, fetched, localStats, monthlyAllowanceUsd) {
+  const usage = fetched.usage
+  const result = {
+    id: account.id,
+    label: account.label,
+    provider: account.provider || null,
+    credentialRef: account.credentialRef,
+    plan: account.plan || 'go',
+    status: usage.status,
+    windows: buildWindows(usage, localStats, monthlyAllowanceUsd),
+    today: buildToday(fetched.exported, fetched.identity, localStats),
+    pricing: {
+      model: TRACKED_MODEL,
+      plan: account.plan || 'go',
+      monthlyAllowanceUsd,
+    },
+  }
+  if (usage.credentialRef) result.credentialRef = usage.credentialRef
+  if (usage.httpStatus !== undefined) result.httpStatus = usage.httpStatus
+  if (typeof usage.detail === 'string' && usage.detail) result.detail = usage.detail
+  return result
+}
+
+/**
+ * 组装一次完整快照：
+ *   1. 各账号并发请求额度 + 今日导出；
+ *   2. 读模型目录里的当前月额度；
+ *   3. 一次扫描会话日志，按 provider 归因并按各账号官方 resetsAt 对齐窗口；
+ *   4. 合并出本机 / 官方总量估算 / 其他人估算。
+ */
+async function buildSnapshot(ctx, route, quota) {
+  const now = Date.now()
+  const usageByPlanPromise = readMonthlyUsageByPlan(ctx)
+  let fetched
+  try {
+    fetched = await Promise.all(quota.accounts.map((account) => fetchOfficialAccount(ctx, account, now)))
+  } catch (error) {
+    // fetchOfficialAccount 内部已吞掉网络错误；这里防御凭据服务的意外异常。
+    fetched = quota.accounts.map(() => ({
+      usage: { status: 'unreachable' },
+      exported: { status: 'unreachable' },
+      identity: null,
+    }))
+    logLine(ctx, `[dsh-quota] 读取账号数据失败: ${error && error.message ? error.message : String(error)}`)
+  }
+  const usageByPlan = await usageByPlanPromise
+
+  const resolved = quota.accounts.map((account) => ({
+    account,
+    monthlyAllowanceUsd: resolveMonthlyAllowance(account, usageByPlan),
+  }))
+  const officialWindowsByAccount = {}
+  for (let index = 0; index < resolved.length; index += 1) {
+    const usage = fetched[index].usage
+    if (usage.status === 'ok' && usage.windows) {
+      officialWindowsByAccount[resolved[index].account.id] = usage.windows
+    }
+  }
+
+  let local
+  try {
+    local = summarizeSpend({
+      now,
+      accounts: resolved.map(({ account }) => ({ id: account.id, providers: account.providers })),
+      officialWindowsByAccount,
+    })
+  } catch (error) {
+    logLine(ctx, `[dsh-quota] 本机日志统计失败: ${error && error.message ? error.message : String(error)}`)
+    local = { today: emptyLocalBucket(), byAccount: {}, latestEventAt: 0, scannedFiles: 0 }
+  }
+
+  const accounts = resolved.map(({ account, monthlyAllowanceUsd }, index) => {
+    const localStats = local.byAccount[account.id] || emptyLocalStats()
+    return buildAccount(account, fetched[index], localStats, monthlyAllowanceUsd)
+  })
+
   const defaultAccount = accounts.find((account) => account.id === quota.defaultAccountId) || accounts[0]
   return {
     ok: true,
@@ -485,14 +816,24 @@ async function buildSnapshot(ctx, route, forceSpend, quota) {
     route: route && typeof route === 'object' ? { provider: route.provider ?? null, model: route.model ?? null } : null,
     accounts,
     defaultAccountId: defaultAccount.id,
-    // 旧客户端兼容：没有 accounts 概念时默认展示的仍是第一个（默认）账号。
+    // 旧客户端兼容：没有 accounts 概念时默认展示的仍是默认账号。
     opencodego: defaultAccount,
-    spend,
+    // 旧客户端兼容：顶层「本机今日花费」保留为所有已配置账号的合计。
+    spend: {
+      today: local.today,
+      latestEventAt: local.latestEventAt,
+      scannedFiles: local.scannedFiles,
+    },
   }
 }
 
+// --- 快照缓存 ----------------------------------------------------------------
+
+let cache = null // { at: number, body: object }
+let inflight = null
+
 /**
- * 取快照：额度按 60 秒 TTL；`force=true` 时同时重算本机花费。
+ * 取快照：额度按 60 秒 TTL；`force=true` 时跳过缓存（并重扫会话日志）。
  *
  * @param ctx - cordis 上下文。
  * @param options - `{ force, route, quota }`。
@@ -502,10 +843,8 @@ async function getSnapshot(ctx, options) {
   const force = options !== undefined && options.force === true
   const route = options === undefined ? null : options.route
   const quota = options && options.quota ? options.quota : resolveQuotaConfig(null)
-  const spendStale = spendCache === null || Date.now() - spendCache.at >= SPEND_TTL_MS
 
-  if (!force && !spendStale && cache !== null && Date.now() - cache.at < CACHE_TTL_MS) {
-    // 缓存命中时只回显调用方报告的路由，不触发任何上游请求。
+  if (!force && cache !== null && Date.now() - cache.at < CACHE_TTL_MS) {
     if (route && typeof route.provider === 'string') {
       cache.body.route = { provider: route.provider ?? null, model: route.model ?? null }
     }
@@ -513,7 +852,7 @@ async function getSnapshot(ctx, options) {
   }
   if (inflight !== null) return inflight
 
-  inflight = buildSnapshot(ctx, route, force, quota)
+  inflight = buildSnapshot(ctx, route, quota)
     .then((body) => {
       cache = { at: Date.now(), body }
       return body
@@ -549,28 +888,14 @@ export function apply(ctx, config) {
 
   // 配置重载后旧缓存里的账号列表可能已经过期，直接清掉，下一次请求重建。
   cache = null
-  spendCache = null
+  inflight = null
+  modelCatalogCache = null
 
   /**
-   * 浏览器信任栅栏（移植自 dsh-whale-widget 的做法）。
-   *
-   * 为什么需要：dsh 的 connection 服务提供 requestRejection(req)，用来拒绝
-   * 伪造 Host/Origin（DNS 重绑定）或未认证的请求。我插件路由如果不走这道
-   * 判断，任意网页都能借本机同源的服务器读写 /__dsh-quota/*，把余额与额度
-   * 读走。官方插件（如 dsh-host-open-in-app）都会先调一次。
-   *
-   * 取舍：connection 不可用时选 fail-open（只 warn 一次后放行），
-   * 而不是把整个额度面板打死 —— 但会打一条 warn 以便发现“栅栏实际失效”。
-   *
-   * @param req - 请求对象。
-   * @param res - 响应对象。
-   * @returns 已拦截返回 true（响应已结束）。
+   * 浏览器信任栅栏。connection 不可用时 fail-open 并 warn 一次，避免把面板打死。
    */
   function rejected(req, res) {
     try {
-      // 注意取法：官方插件用 Reflect.get(ctx, 'connection')，而不是
-      // ctx.get('connection') —— 后者是惰性查找，与 cordis 注册进 ctx 的服务
-      // 不是同一个通道。照搬官方写法才能真的拿到栅栏。
       const connection = ctx.get('connection') || Reflect.get(ctx, 'connection')
       if (!connection || typeof connection.requestRejection !== 'function') {
         if (!rejected.warned) {
@@ -585,7 +910,6 @@ export function apply(ctx, config) {
       res.end()
       return true
     } catch {
-      // 栅栏自身报错时不要连带把接口打挂，放行并让下游自行判断。
       return false
     }
   }
@@ -618,7 +942,6 @@ export function apply(ctx, config) {
       { kind: 'exact', path: `${ROUTE_PREFIX}/state`, handler: handleState },
       { kind: 'exact', path: `${ROUTE_PREFIX}/refresh`, handler: handleRefresh },
     ]) {
-      // 统一在这里套上信任栅栏，避免以后新增路由忘了加。
       const inner = route.handler
       const guarded = {
         ...route,
@@ -630,11 +953,6 @@ export function apply(ctx, config) {
       const dispose = host.register(guarded)
       if (typeof dispose === 'function') disposers.push(dispose)
     }
-    // 卸载清理：把 disposer 交给 ctx.effect 收集，而不是 ctx.cleanup。
-    // cordis 没有 ctx.cleanup —— 它的上下文是严格白名单代理，读一个未声明的属性
-    // 会直接抛 `cannot get property "cleanup" without inject`，把整棵插件树打挂
-    // （0.3.0 的启动失败就死在这一行）。注册类副作用的官方写法是
-    // `ctx.effect(() => host.register(...))`，由 effect 统一收集返回值。
     return () => {
       for (const dispose of disposers) dispose()
     }
@@ -649,5 +967,5 @@ export function apply(ctx, config) {
     })
   }
 
-  logLine(ctx, `[dsh-quota] 已挂载 /__dsh-quota（Go 额度 + 今日花费 + DeepSeek 余额，${quota.accounts.length} 个账号）`)
+  logLine(ctx, `[dsh-quota] 已挂载 /__dsh-quota（分渠道额度 + 本机/其他人用量，${quota.accounts.length} 个账号）`)
 }

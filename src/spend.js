@@ -1,25 +1,23 @@
 // dsh-quota — 本地花费核算（宿主侧）。
 //
-// 为什么需要它：OpenCode Go 的用量接口只返回三个窗口的**整数百分比**，既没有按天数据，
-// 也没有金额（`/zen/go/v1/usage/daily`、`/billing`、`/credits`、`/spend` 均为 404，
-// 查询参数 window/granularity/period 一律被忽略；实测响应体只有
-// `usage.<window>.{status,percent,resetsAt}` 三个键）。
+// 为什么需要它：OpenCode Go 的用量接口只返回三个窗口的**整数百分比**，没有按天、
+// 按账号或按请求明细；金额与 token 只能在本地算。
 //
-// 所以「今天花了多少美刀」和「5.7% 这种小数」都只能自己算。
+// 数据来源：DSH 自己的会话日志 `~/.dsh/sessions/**/session*.jsonl.zstd`。
+// 当前 DSH 写的是 `session.v4.jsonl.zstd`，同一会话目录里还可能有历史的 v3 或
+// 无版本号日志：**每个会话目录只读版本最高的那一个文件**，否则同一批请求会重复累计。
 //
-// 数据来源：DSH 自己的会话日志 `~/.dsh/sessions/**/session.jsonl.zstd`。
-// 每个请求在 `request/header` 事件里带 `config.provider` / `config.model`，
-// 紧随其后的 `assistant/chunk`（`chunk.type === "usage"`）带 provider 上报的精确 token 数：
-// `inputTokens`（未命中缓存的输入）、`outputTokens`、`cacheReadTokens`。
-// 按路由归因后只统计 OpenCode Go 的流量，再按 DeepSeek V4.1 Flash 在 Go 上的单价计价。
+// 每次模型响应在 `assistant/message` 里带 `data.usage`：
+//   inputTokens（未命中缓存的输入）、outputTokens、cacheReadTokens
+// 路由取自 `data.message.source.provider`（旧 v3 格式相同；更老格式看 request/header）。
 //
-// 计价（USD / 1M tokens，来源 https://opencode.ai/docs/go/ 的 DeepSeek V4.1 Flash 行）：
+// 按路由分别累计到对应账号，再按 DeepSeek V4.1 Flash 的官方单价计价（USD / 1M tokens）：
 //   低谷（Off-Peak）输入 0.15 / 输出 0.60 / 缓存读 0.003
 //   高峰（Peak）    输入 0.30 / 输出 1.20 / 缓存读 0.006
 // 高峰时段：UTC 周一至周五 01:00–04:00 与 06:00–10:00，其余（含周末）为低谷。
 //
-// 日志是**多帧 zstd**（每批追加一个帧）：Node 的 `zstdDecompressSync` 只解第一帧
-// （实测只拿到开头 212 字节），所以这里按帧魔数切分后逐帧解压。
+// 日志是**多帧 zstd**（每批追加一个帧）：Node 的 zstdDecompressSync 只解第一帧，
+// 所以这里按帧魔数切分后逐帧解压。
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -29,20 +27,17 @@ import zlib from 'node:zlib'
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
 /**
- * 只统计这些路由：OpenCode Go 上的 DeepSeek V4.1 Flash。
+ * 旧版默认跟踪的路由。
  *
- * 为什么是两个：0.3.2 起改用 Harness 内置的 `opencode-go` 路由，自定义的
- * `opencode-go-v41` 已废弃；但历史会话日志里记的仍是旧路由名。两个都认，
- * 否则换路由那一刻起，「今天 / 本窗口」的金额会凭空掉一截。
+ * 0.3.2 起 Harness 内置 `opencode-go`，自定义 `opencode-go-v41` 已废弃；历史会话
+ * 仍可能记着旧名。新版按账号配置的 provider 归因，这两个常量只作旧配置兜底。
  */
 export const TRACKED_PROVIDERS = Object.freeze(['opencode-go', 'opencode-go-v41'])
 /** 旧名保留：外部若仍引用它，行为不变（指向已废弃的自定义路由）。 */
 export const TRACKED_PROVIDER = 'opencode-go-v41'
 export const TRACKED_MODEL = 'deepseek-v4.1-flash'
-/** 归因用的快速查表。 */
-const TRACKED = new Set(TRACKED_PROVIDERS)
 
-/** 单价表（USD / 1M tokens）。 */
+/** 单价表（USD / 1M tokens），已与官方 models 元数据核对。 */
 const RATES = {
   deepseekV41Flash: {
     offPeak: { input: 0.15, output: 0.6, cacheRead: 0.003 },
@@ -51,13 +46,16 @@ const RATES = {
 }
 
 /**
- * Go 计划里 V4.1 Flash 的窗口预算（美元）。
+ * Go 计划里 DeepSeek V4.1 Flash 的月额度与三个窗口的占比。
  *
- * ⚠️ 这几个数字**只作为粗略参考**，不参与任何百分比计算 ——
- * 实测 rolling $0.89/12 = 7.4% 却与官方 6% 对不上，weekly 更是差了 50 多个
- * 百分点，说明预算基数与官方口径并不一致。界面因此只展示金额，不算百分比。
+ * 官方 models 元数据当前给的是 `go.monthly_usage.go = 100`；5 小时窗口是月额度的
+ * 20%，周窗口是 50%，月窗口是 100%。这些值只用于估算「账号官方总量」，最终展示
+ * 仍以 `/usage` 返回的官方整数百分比为准。
  */
-export const V41_WINDOW_BUDGET_USD = { rolling: 12, weekly: 30, monthly: 60 }
+export const V41_MONTHLY_ALLOWANCE_USD = 100
+export const V41_WINDOW_FRACTIONS = Object.freeze({ rolling: 0.2, weekly: 0.5, monthly: 1 })
+/** 兼容旧调用方：按默认 Go 月额度 $100 算出的三个窗口额度。 */
+export const V41_WINDOW_BUDGET_USD = Object.freeze({ rolling: 20, weekly: 50, monthly: 100 })
 
 /** Go 的窗口长度：rolling 5 小时、weekly 7 天、monthly 按上游重置时间走。 */
 const ROLLING_WINDOW_MS = 5 * 60 * 60 * 1000
@@ -66,12 +64,6 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 /**
  * 由官方窗口的重置时间反推该窗口的**起始时间**，让本机统计与官方同口径。
  *
- * 为什么必须这么做：官方 weekly 的重置时间是**下周一 00:00 UTC**，也就是
- * 自然周（周一到周日）；而本机原先用「最近 7 天」滑动窗口，会把上一周整周的
- * 消耗算进本周 —— 实测多算 6.6 天（159.5 小时），本机 56.4% 对官方 3%。
- * 两者口径不同，任何比较都无意义。
- *
- * 推导方式：重置时间减去一个窗口长度，就是这个窗口的起点。
  *   rolling  resetsAt - 5h
  *   weekly   resetsAt - 7d
  *   monthly  resetsAt - 1 个月（自然月，逐月回退并夹住月末溢出）
@@ -86,20 +78,18 @@ export function windowStartFrom(resetsAt, window) {
   if (window === 'rolling') return at - ROLLING_WINDOW_MS
   if (window === 'weekly') return at - WEEK_MS
   if (window === 'monthly') {
-    // 自然月回退：先把日期挪到上个月的同一日，再夹住月末溢出
-    // （3/31 回退一个月不该落到 3/3）。
     const end = new Date(at)
     const targetMonth = end.getUTCMonth() - 1
     const day = end.getUTCDate()
     const shifted = new Date(Date.UTC(end.getUTCFullYear(), targetMonth, 1,
       end.getUTCHours(), end.getUTCMinutes(), end.getUTCSeconds(), end.getUTCMilliseconds()))
-    // 下个月的 0 号 = 上个月最后一天，用来夹住日期。
     const lastDay = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 0)).getUTCDate()
     shifted.setUTCDate(Math.min(day, lastDay))
     return shifted.getTime()
   }
   return null
 }
+
 /**
  * 该时刻是否处于高峰计价时段。
  *
@@ -159,27 +149,20 @@ function decodeSessionLog(buffer) {
   return text
 }
 
+/** 会话日志文件名：`session.jsonl.zstd` / `session.v3.jsonl.zstd` / `session.v4.jsonl.zstd`… */
+const SESSION_FILE = /^session(?:\.v(\d+))?\.jsonl\.zstd$/
+
 /**
  * 递归收集会话日志文件。
  *
- * @param root - `~/.dsh/sessions`。
+ * 每个会话目录只取版本号最高的一个日志：v4 是当前的全量重写版，v3 是旧的全量版，
+ * 无版本号的是更早的旧文件。它们的时间范围互相重叠，同时读会把同一请求算多次。
+ *
+ * @param roots - 会话根目录数组。
  * @returns 文件绝对路径数组。
  */
 function collectSessionFiles(roots) {
   const files = []
-  /**
-   * 递归查找会话目录，每个目录只取**一个**日志文件。
-   *
-   * 为什么要去重：DSH 从某个版本起改用 `session.v3.jsonl.zstd`，而它并非增量文件，
-   * 而是同一会话的**全量重写版**——新旧两个文件的时间范围完全重叠。两个都读会把
-   * 同一份用量算两遍（实测金额直接翻倍，周窗口因此高出约 1.5 倍）。
-   *
-   * 取舍：v3 更全（覆盖到更晚的时间），所以有 v3 就用 v3；只有完全没有 v3 的
-   * 老会话才退回旧文件。
-   *
-   * @param root - `~/.dsh/sessions`。
-   * @returns 文件绝对路径数组（每个会话目录最多一个）。
-   */
   const walk = (dir) => {
     let entries
     try {
@@ -187,13 +170,16 @@ function collectSessionFiles(roots) {
     } catch {
       return
     }
-    const v3 = path.join(dir, 'session.v3.jsonl.zstd')
-    const legacy = path.join(dir, 'session.jsonl.zstd')
-    const hasV3 = fs.existsSync(v3)
-    const hasLegacy = fs.existsSync(legacy)
-    if (hasV3 || hasLegacy) {
-      // 这是一个会话目录：只取一个文件，不再往下递归。
-      files.push(hasV3 ? v3 : legacy)
+    const candidates = []
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      const match = SESSION_FILE.exec(entry.name)
+      if (!match) continue
+      candidates.push({ name: entry.name, version: match[1] ? Number(match[1]) : 1 })
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.version - a.version)
+      files.push(path.join(dir, candidates[0].name))
       return
     }
     for (const entry of entries) {
@@ -210,18 +196,15 @@ function makeBucket(since) {
 }
 
 /**
- * 把一次请求的用量累加进所有窗口。
+ * 把一次请求的用量累加进该账号的所有窗口。
  *
- * 抽出来是因为两种日志格式（旧 `assistant/chunk` 与 v3 `assistant/message`）
- * 都要用它，避免同一段累加逻辑写两遍而走样。
- *
- * @param buckets - 四个窗口的累加器。
+ * @param buckets - 该账号的五个窗口累加器。
  * @param at - 该次用量的时间（epoch 毫秒）。
  * @param cost - 已按高峰/低谷计价好的美元金额。
  * @param usage - `{ inputTokens, outputTokens, cacheReadTokens }`。
+ * @param peak - 该时刻是否高峰。
  */
-function accumulate(buckets, at, cost, usage) {
-  const peak = isPeakHour(at)
+function accumulate(buckets, at, cost, usage, peak) {
   for (const bucket of Object.values(buckets)) {
     if (at < bucket.since) continue
     bucket.costUsd += cost
@@ -233,29 +216,93 @@ function accumulate(buckets, at, cost, usage) {
   }
 }
 
+/** 把原始累加器转成可序列化形状。 */
+function shape(bucket) {
+  return {
+    since: new Date(bucket.since).toISOString(),
+    costUsd: Number(bucket.costUsd.toFixed(6)),
+    attempts: bucket.attempts,
+    peakAttempts: bucket.peakAttempts,
+    tokens: {
+      input: bucket.input,
+      output: bucket.output,
+      cacheRead: bucket.cacheRead,
+      total: bucket.input + bucket.output + bucket.cacheRead,
+    },
+  }
+}
+
+/** 把多个原始累加器相加，用于兼容旧接口的全局合计。 */
+function sumBuckets(buckets) {
+  const first = buckets[0]
+  const total = makeBucket(first ? first.since : 0)
+  if (first) {
+    let earliest = first.since
+    for (const bucket of buckets) if (bucket.since < earliest) earliest = bucket.since
+    total.since = earliest
+  }
+  for (const bucket of buckets) {
+    total.costUsd += bucket.costUsd
+    total.attempts += bucket.attempts
+    total.peakAttempts += bucket.peakAttempts
+    total.input += bucket.input
+    total.output += bucket.output
+    total.cacheRead += bucket.cacheRead
+  }
+  return total
+}
+
+const WINDOW_KEYS = ['today', 'todayUtc', 'rolling5h', 'weekly', 'monthly']
+
 /**
- * 统计本机在若干时间窗口内的 OpenCode Go / V4.1 Flash 花费与 token 用量。
+ * 按账号/provider 路由统计本机的 OpenCode Go / V4.1 Flash 花费与 token 用量。
  *
- * 一次扫描同时算出四个窗口：今日（本地 00:00 起）、最近 5 小时、最近 7 天、本月。
- * 数值是**按单价表本地计价**的估算，不等于 OpenCode 控制台的账单口径；
- * 只覆盖本机 DSH 的流量，其它客户端（OpenCode CLI/TUI 等）不计入。
+ * 一次扫日志同时给出：
+ *   · 每个账号：today（本地自然日）、todayUtc（UTC 日，用于对齐后台导出）、
+ *     rolling5h / weekly / monthly（各自对齐该账号的官方 resetsAt）；
+ *   · 顶层合计：today / rolling5h / weekly / monthly（兼容旧调用方）。
  *
- * @param options - `{ sessionsRoot, now, trackedProviders }`；`trackedProviders` 缺省用
- *   {@link TRACKED_PROVIDERS}，多账号配置可把第二个账号的 provider 路由并进来。
- * @returns `{ now, today, rolling5h, weekly, monthly, scannedFiles }`。
+ * 金额是**按官方单价表在本机估算**的，不是 OpenCode 账单；只覆盖本机 DSH 日志，
+ * 其他电脑、其他客户端和其它人的用量不在本机统计里。
+ *
+ * @param options - `{ sessionsRoot?, sessionsRoots?, now?, trackedProviders?,
+ *   accounts?: [{ id, providers: string[] }], officialWindowsByAccount? }`。
+ *   `accounts` 不传时退回旧行为：把所有 trackedProviders 合并成一个总数。
+ * @returns 统计结果；`byAccount[accountId]` 是分账号数据。
  */
 export function summarizeSpend(options) {
   const now = options && Number.isFinite(options.now) ? options.now : Date.now()
-  const tracked =
-    options && Array.isArray(options.trackedProviders) && options.trackedProviders.length > 0
-      ? new Set(options.trackedProviders.filter((provider) => typeof provider === 'string' && provider.length > 0))
-      : TRACKED
-  // 需要统计的 sessions 根目录（可以有多个）。
-  //
-  // 为什么不止一个：备用实例（rescue）用独立的 DSH_HOME（`~/.dsh-rescue/home`），
-  // 它产生的用量记在那边的会话日志里。只扫主实例会漏掉这部分 —— 实测漏掉
-  // 过 67 次调用。所以这里把所有存在的实例目录都收集起来一起扫。
+
+  const defs = []
+  const rawAccounts = options && Array.isArray(options.accounts) ? options.accounts : null
+  if (rawAccounts !== null) {
+    for (const raw of rawAccounts) {
+      if (!raw || typeof raw !== 'object') continue
+      const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+      if (!id) continue
+      const providers = []
+      if (Array.isArray(raw.providers)) {
+        for (const provider of raw.providers) {
+          if (typeof provider === 'string' && provider.length > 0 && !providers.includes(provider)) {
+            providers.push(provider)
+          }
+        }
+      }
+      defs.push({ id, providers })
+    }
+  }
+  if (defs.length === 0) {
+    const tracked =
+      options && Array.isArray(options.trackedProviders) && options.trackedProviders.length > 0
+        ? options.trackedProviders.filter((provider) => typeof provider === 'string' && provider.length > 0)
+        : [...TRACKED_PROVIDERS]
+    defs.push({ id: '__all__', providers: tracked.length > 0 ? [...new Set(tracked)] : [...TRACKED_PROVIDERS] })
+  }
+
   const sessionsRoots = (() => {
+    if (options && Array.isArray(options.sessionsRoots) && options.sessionsRoots.length > 0) {
+      return [...new Set(options.sessionsRoots)]
+    }
     if (options && options.sessionsRoot) {
       return Array.isArray(options.sessionsRoot) ? options.sessionsRoot : [options.sessionsRoot]
     }
@@ -263,52 +310,58 @@ export function summarizeSpend(options) {
     const roots = []
     const primary = process.env.DSH_HOME || path.join(home, '.dsh')
     roots.push(path.join(primary, 'sessions'))
-    // 约定的备用实例位置；不存在就自动跳过（collectSessionFiles 对缺失目录是宽容的）。
+    // 约定的备用实例位置；不存在就自动跳过。
     if (home) roots.push(path.join(home, '.dsh-rescue', 'home', 'sessions'))
-    return roots
+    return [...new Set(roots)]
   })()
 
-  const dayStart = new Date(now)
-  dayStart.setHours(0, 0, 0, 0)
+  const localDay = new Date(now)
+  localDay.setHours(0, 0, 0, 0)
+  const utcDay = new Date(now)
+  const utcDayStart = Date.UTC(utcDay.getUTCFullYear(), utcDay.getUTCMonth(), utcDay.getUTCDate())
+  // 「本月」的回退起点：本地当月 1 日 00:00（不能拿 dayStart 冒充）。
+  const localMonth = new Date(now)
+  localMonth.setDate(1)
+  localMonth.setHours(0, 0, 0, 0)
 
-  // 起算时间：
-  //   today     本地 00:00
-  //   rolling5h 最近 5 小时（与官方 resetsAt - 5h 天然一致）
-  //   weekly    官方 resetsAt 反推（自然周）；拿不到官方时间才回退滑动 7 天
-  //   monthly   官方 resetsAt 反推（自然月）；拿不到则回退本地月初
-  //
-  // 为什么要让调用方传入官方窗口时间：官方 weekly 是自然周、monthly 是自然月，
-  // 而滑动 7 天 / 本地月初与它们并不等价，直接比较会得出荒谬结论。
-  const official = (options && options.officialWindows) || null
-  const aligned = (name, fallback) => {
-    const w = official && official[name]
-    const start = w ? windowStartFrom(w.resetsAt, name) : null
-    return start === null ? fallback : start
+  const officialByAccount =
+    options && options.officialWindowsByAccount && typeof options.officialWindowsByAccount === 'object'
+      ? options.officialWindowsByAccount
+      : {}
+
+  const stateByProvider = new Map()
+  const states = defs.map((def) => {
+    const official = officialByAccount[def.id] || {}
+    const aligned = (name, fallback) => {
+      const raw = official[name]
+      const resetsAt = raw && typeof raw === 'object' ? raw.resetsAt : raw
+      const start = windowStartFrom(resetsAt, name)
+      return start === null ? fallback : start
+    }
+    const buckets = {
+      today: makeBucket(localDay.getTime()),
+      todayUtc: makeBucket(utcDayStart),
+      // 官方 rolling 窗口的 resetsAt 可能比 now−5h 更晚（窗口刚启动）：必须用官方
+      // 起点，否则会把窗口开始前的流量算进来。窗口未开始时起点就是 now。
+      rolling5h: makeBucket(aligned('rolling', now - ROLLING_WINDOW_MS)),
+      weekly: makeBucket(aligned('weekly', now - WEEK_MS)),
+      monthly: makeBucket(aligned('monthly', localMonth.getTime())),
+    }
+    const state = { id: def.id, buckets }
+    for (const provider of def.providers) {
+      if (!stateByProvider.has(provider)) stateByProvider.set(provider, state)
+    }
+    return state
+  })
+
+  let earliest = Infinity
+  for (const state of states) {
+    for (const bucket of Object.values(state.buckets)) {
+      if (bucket.since < earliest) earliest = bucket.since
+    }
   }
-  // 「本月」的回退起点：本地当月 1 日 00:00。
-  // 注意不能拿 dayStart 冒充 —— 那是今天 0 点，会让「本月」退化成「今天」。
-  const monthStart = new Date(now)
-  monthStart.setDate(1)
-  monthStart.setHours(0, 0, 0, 0)
-  const buckets = {
-    today: makeBucket(dayStart.getTime()),
-    rolling5h: makeBucket(now - ROLLING_WINDOW_MS),
-    weekly: makeBucket(aligned('weekly', now - WEEK_MS)),
-    monthly: makeBucket(aligned('monthly', monthStart.getTime())),
-  }
-  // rolling 也优先对齐官方：官方 5 小时窗口的起点可能因会话延长而略早于 now-5h。
-  const rollingAligned = aligned('rolling', now - ROLLING_WINDOW_MS)
-  if (rollingAligned < buckets.rolling5h.since) buckets.rolling5h.since = rollingAligned
+  if (!Number.isFinite(earliest)) earliest = 0
 
-  // 最早的起算点：早于它的文件一定没有任何窗口的数据，可以直接跳过。
-  const earliest = Math.min(
-    buckets.today.since,
-    buckets.rolling5h.since,
-    buckets.weekly.since,
-    buckets.monthly.since,
-  )
-
-  // 统计到的最新用量事件时间（epoch 毫秒），0 表示没扫到任何用量。
   let latestEventAt = 0
   const files = collectSessionFiles(sessionsRoots)
   for (const file of files) {
@@ -338,29 +391,26 @@ export function summarizeSpend(options) {
       } catch {
         continue
       }
-      // 旧格式：request/header 建立路由，随后的 assistant/chunk 带 usage。
+      // 最老格式：request/header 建立路由，随后的 assistant/chunk 带 usage。
       if (event.type === 'request/header') {
         const config = event.data && event.data.header ? event.data.header.config : null
         route = config ? { provider: config.provider, model: config.model } : null
         continue
       }
 
-      // ── 新格式（session.v3.jsonl.zstd）──────────────────────────────────
-      // v3 把 usage 提到了事件顶层 `data.usage`，路由信息则内联在
-      // `data.message.source.{provider,model}`。注意：
-      //   · 不能用 `data.stream[].chunk.usage` —— 那是同一份数据的副本，
-      //     读它会让金额翻倍；
-      //   · provider 取自事件自身，不依赖前面是否出现过 request/header
-      //     （v3 里 request/header 极少）。
+      // v3 / v4：usage 在事件顶层 data.usage，路由内联在 data.message.source。
+      // v4 与旧 v3 在这一层结构相同；只读这个字段，不能再读 stream 里的副本。
       if (event.type === 'assistant/message') {
-        const usage = event.data ? event.data.usage : null
-        if (!usage) continue
-        if (typeof event.time !== 'number') continue
-        const message = event.data ? event.data.message : null
-        const source = message && message.source ? message.source : null
-        if (!source || !tracked.has(source.provider)) continue
+        const data = event.data || {}
+        const usage = data.usage
+        if (!usage || typeof event.time !== 'number') continue
+        const source = data.message && data.message.source ? data.message.source : null
+        if (!source || typeof source.provider !== 'string') continue
+        const state = stateByProvider.get(source.provider)
+        if (!state) continue
         if (event.time > latestEventAt) latestEventAt = event.time
-        accumulate(buckets, event.time, priceUsage(usage, isPeakHour(event.time)), usage)
+        const peak = isPeakHour(event.time)
+        accumulate(state.buckets, event.time, priceUsage(usage, peak), usage, peak)
         continue
       }
 
@@ -368,37 +418,39 @@ export function summarizeSpend(options) {
       if (event.type !== 'assistant/chunk') continue
       const chunk = event.data ? event.data.chunk : null
       if (!chunk || chunk.type !== 'usage') continue
-      if (route === null || !tracked.has(route.provider)) continue
+      if (route === null || typeof route.provider !== 'string') continue
+      const state = stateByProvider.get(route.provider)
+      if (!state) continue
       if (typeof event.time !== 'number') continue
-      // 记录统计到的最新用量时间，供界面判断数据新鲜度。
       if (event.time > latestEventAt) latestEventAt = event.time
-
-      accumulate(buckets, event.time, priceUsage(chunk.usage || {}, isPeakHour(event.time)), chunk.usage || {})
+      const usage = chunk.usage || {}
+      const peak = isPeakHour(event.time)
+      accumulate(state.buckets, event.time, priceUsage(usage, peak), usage, peak)
     }
   }
 
-  const shape = (bucket) => ({
-    since: new Date(bucket.since).toISOString(),
-    costUsd: Number(bucket.costUsd.toFixed(6)),
-    attempts: bucket.attempts,
-    peakAttempts: bucket.peakAttempts,
-    tokens: { input: bucket.input, output: bucket.output, cacheRead: bucket.cacheRead },
-  })
+  const byAccount = {}
+  for (const state of states) {
+    byAccount[state.id] = Object.fromEntries(
+      WINDOW_KEYS.map((key) => [key, shape(state.buckets[key])]),
+    )
+  }
+
+  const aggregate = {}
+  for (const key of WINDOW_KEYS) {
+    aggregate[key] = shape(sumBuckets(states.map((state) => state.buckets[key])))
+  }
 
   return {
     now: new Date(now).toISOString(),
-    today: shape(buckets.today),
-    rolling5h: shape(buckets.rolling5h),
-    weekly: shape(buckets.weekly),
-    monthly: shape(buckets.monthly),
+    today: aggregate.today,
+    todayUtc: aggregate.todayUtc,
+    rolling5h: aggregate.rolling5h,
+    weekly: aggregate.weekly,
+    monthly: aggregate.monthly,
+    byAccount,
     scannedFiles: files.length,
-    /**
-     * 统计到的最新一条用量事件的时间（epoch 毫秒）。
-     *
-     * 为什么需要它：DSH 是**攒批**写会话日志的，当前正在进行的会话最新数据
-     * 可能落后几分钟到几十分钟。不了解这一点，就会把「本机数字比官方小」
-     * 误当成插件算错。界面据此判断新鲜度，滞后的窗口不再冒充精确值。
-     */
+    /** 统计到的最新一条用量事件时间（epoch 毫秒）；0 表示没扫到任何跟踪路由的用量。 */
     latestEventAt,
   }
 }
@@ -411,5 +463,10 @@ export function summarizeSpend(options) {
  */
 export function summarizeTodaySpend(options) {
   const all = summarizeSpend(options)
-  return { ...all.today, windows: { rolling5h: all.rolling5h, weekly: all.weekly, monthly: all.monthly } }
+  return {
+    ...all.today,
+    windows: { rolling5h: all.rolling5h, weekly: all.weekly, monthly: all.monthly },
+    byAccount: all.byAccount,
+    latestEventAt: all.latestEventAt,
+  }
 }
