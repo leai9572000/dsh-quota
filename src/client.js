@@ -19,9 +19,11 @@
 
 window.__ModuleLoader__.load({
   id: 'dsh-quota',
+  deps: ['./client.usage.js'],
   factory: (require) => {
     const React = require('react')
     const { useCallback, useEffect, useRef, useState } = React
+    const usageStats = require('./client.usage.js')
 
     const NS = 'quota'
     const ROUTE = '/__dsh-quota'
@@ -1028,6 +1030,8 @@ window.__ModuleLoader__.load({
           QuotaGuard,
         ),
       )
+
+      ctx.inject(['locale', 'uiWorkspace'], (scope) => usageStats.apply(scope, QuotaBoundary))
     }
 
     return { apply, inject: ['slots'] }

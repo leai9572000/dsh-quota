@@ -30,6 +30,7 @@
 // 本机端点（浏览器同源访问）：
 //   GET  /__dsh-quota/state    读取缓存快照（60 秒刷新）
 //   POST /__dsh-quota/refresh  强制刷新
+//   GET  /__dsh-quota/usage-summary  本机会话用量统计
 //
 // 安全边界：
 //   * API key 只在宿主进程中解析与使用，绝不进入响应体、日志或客户端代码；
@@ -43,6 +44,7 @@ import {
   V41_WINDOW_FRACTIONS,
   summarizeSpend,
 } from './spend.js'
+import { createUsageSummaryHandler, USAGE_SUMMARY_PATH } from './usage-stats.js'
 
 export const name = 'dsh-quota'
 
@@ -885,6 +887,7 @@ function readRoute(url) {
 
 export function apply(ctx, config) {
   const quota = resolveQuotaConfig(config)
+  const handleUsageSummary = createUsageSummaryHandler(ctx.get('profileContext')?.home)
 
   // 配置重载后旧缓存里的账号列表可能已经过期，直接清掉，下一次请求重建。
   cache = null
@@ -941,6 +944,7 @@ export function apply(ctx, config) {
     for (const route of [
       { kind: 'exact', path: `${ROUTE_PREFIX}/state`, handler: handleState },
       { kind: 'exact', path: `${ROUTE_PREFIX}/refresh`, handler: handleRefresh },
+      { kind: 'exact', path: USAGE_SUMMARY_PATH, handler: handleUsageSummary },
     ]) {
       const inner = route.handler
       const guarded = {

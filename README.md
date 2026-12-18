@@ -1,6 +1,6 @@
 # dsh-quota
 
-> v0.5.1
+> v0.6.0
 
 在 DeepSeek Harness Web GUI 输入框右下角显示 **OpenCode Go 订阅额度**；顶部账号标签会同时切换该账号的额度和用量：
 
@@ -53,7 +53,18 @@
 没有导出的账号（key 没有 Usage 读取权限）会把「今日其他人」显示为 `—` 并说明原因，
 不会显示成 `$0`；它的官方窗口估算（5 小时 / 本周 / 本月）仍会显示。
 
-## 数据口径（v0.5.1）
+## 本机使用统计
+
+安装 `dsh-quota` 后，左侧栏的「使用统计」显示本机 DSH 会话的 Token 总量、连续使用天数、每日趋势、模型用量和会话排行。
+
+- **缓存日历**按每条模型响应记录的本地日期分组。月历同时显示当天的命中率与缓存读取量，点日期可看未缓存输入、缓存读取、缓存写入和输出的明细。
+- **命中率**为 `缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入）`。
+- **每日 Token 趋势**按会话最后活跃日汇总会话检查点。悬停柱子可看日期、Token 总数、会话数和轮数。
+- 会话移入回收站后，重新统计时会扣除它的用量。恢复会话后，缓存日历会重新读取日志，趋势和总量随会话检查点重建更新。
+
+使用统计界面和检查点汇总改编自 [dsh-usage-stats](https://github.com/inezmitche46-maker/dsh-usage-stats)，保留 MIT 版权声明。
+
+## 订阅额度的数据口径
 
 ### 1. 官方额度与金额换算
 
@@ -149,13 +160,14 @@ token 字段：`inputTokens`（未命中缓存的输入）、`outputTokens`、`c
 |---|---|---|
 | GET | `/__dsh-quota/state` | 缓存快照（60 秒 TTL） |
 | POST | `/__dsh-quota/refresh` | 强制刷新（重新读官方接口并重扫会话日志） |
+| GET | `/__dsh-quota/usage-summary` | 本机使用统计（30 秒 TTL，仅允许本机请求） |
 
 ## 安全边界
 
 - API key 只在宿主进程解析（优先 `ctx.credentials`，退回环境变量），不进入任何响应、
   日志或浏览器代码。
 - 浏览器只访问本机同源端点 `/__dsh-quota/*`，不直连第三方域名。
-- 两条自定义路由先走 `connection.requestRejection(req)` 信任栅栏。
+- 自定义路由先走 `connection.requestRejection(req)` 信任栅栏。
 - 上游失败只返回粗粒度状态（`no-credential` / `unauthorized` / `timeout` / `unreachable` /
   `upstream-error` / `bad-payload` / `missing-scope`），不回显原始响应正文。
 - 上游 CSV 在宿主内解析聚合，原始导出行（含其他成员姓名/邮箱）不发送给客户端。
@@ -176,6 +188,8 @@ token 字段：`inputTokens`（未命中缓存的输入）、`outputTokens`、`c
 - 日志仍在写入时会滞后几十秒到几分钟；今日有导出时不影响金额拆分，窗口估算仍可能有小差距。
 
 ## 安装 / 更新
+
+需要 DSH `^0.3.0-rc.3` 和 Node `>=22.19`。若已安装独立的 `dsh-usage-stats`，先在插件管理中停用它，随后启用新版 `dsh-quota`，避免两个插件注册同一个侧栏入口。
 
 ```bash
 dsh plugin --profile web add github:leai9572000/dsh-quota

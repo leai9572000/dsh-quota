@@ -1,7 +1,7 @@
 {
   "name": "dsh-quota",
-  "version": "0.5.1",
-  "description": "Local-only quota badge for DeepSeek Harness: shows OpenCode Go subscription usage windows (5-hour / weekly / monthly) plus per-channel local-me / others token and cost estimates. Credentials stay on the host half; zero third-party browser requests.",
+  "version": "0.6.0",
+  "description": "OpenCode Go subscription quota and local usage statistics for DeepSeek Harness, including daily cache hits, token trends and per-session totals.",
   "type": "module",
   "license": "MIT",
   "author": "leai9572000",
@@ -15,7 +15,7 @@
   },
   "keywords": ["dsh-plugin", "deepseek-harness", "quota", "usage"],
   "files": ["src/", "cordis.patch.yml", "README.md"],
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=22.19", "dsh": "^0.3.0-rc.3" },
   "publishConfig": { "access": "public" },
   "main": "src/index.js",
   "exports": {
@@ -26,7 +26,8 @@
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-workspace"]
     }
   }
 }
